@@ -1,0 +1,30 @@
+preprocessing:
+  hsv:
+    hue_shift: 0
+    saturation_percent: 100
+    value_percent: 100
+  contrast_percent: 100
+  gamma: 1.0
+  blur: 0
+  sharpen_percent: 0
+  mask:
+    enabled: true
+    h_min: 90
+    h_max: 135
+    s_min: 60
+    s_max: 255
+    v_min: 15
+    v_max: 220
+    morph_open: 1
+    morph_close: 2
+    overlay_alpha_percent: 35
+    overlay_enabled: false
+  segment_colorize:
+    enabled: true
+    target_hue: 20
+    target_saturation: 70
+    value_percent: 120
+    value_offset: 0
+    min_value: 125
+    alpha_percent: 95
+    feather: 3

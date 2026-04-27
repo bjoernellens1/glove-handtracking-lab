@@ -1,0 +1,50 @@
+preprocessing:
+  crop:
+    enabled: false
+    x: 0
+    y: 0
+    w: 0
+    h: 0
+  resize:
+    width: 0
+    height: 0
+  hsv:
+    hue_shift: 0
+    saturation_percent: 100
+    value_percent: 100
+  contrast_percent: 100
+  gamma: 1.0
+  blur: 0
+  sharpen_percent: 0
+  negate: false
+  mask:
+    enabled: false
+    h_min: 0
+    h_max: 179
+    s_min: 0
+    s_max: 255
+    v_min: 0
+    v_max: 255
+    morph_open: 0
+    morph_close: 0
+    overlay_alpha_percent: 35
+    overlay_enabled: true
+  segment_colorize:
+    enabled: false
+    target_hue: 20
+    target_saturation: 70
+    value_percent: 120
+    value_offset: 0
+    min_value: 115
+    alpha_percent: 95
+    feather: 3
+
+tracker:
+  num_hands: 2
+  min_hand_detection_confidence: 0.5
+  min_hand_presence_confidence: 0.5
+  min_tracking_confidence: 0.5
+
+ui:
+  window_name: "glove-handtracking-lab"
+  trackbars_name: "tuning"
