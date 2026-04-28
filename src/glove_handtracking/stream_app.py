@@ -428,27 +428,6 @@ def main() -> None:
                     frame_buffer.push(pipeline_frame)
                 last_pipeline_frame = pipeline_frame
 
-            if frame_packet is None and not _stepped:
-                if capture.eof:
-                    break
-                _publish_idle(web_publisher, last_visual, paused)
-                paused, key_step = _handle_opencv_keys(args, paused)
-                if key_step != 0:
-                    step_request = key_step
-                continue
-
-            with profiler.stage("preprocess"):
-                # Read live trackbar config before preprocessing.
-                current_config = trackbar_ui.read_config() if trackbar_ui else pipeline_config
-                if trackbar_ui and current_config is not pipeline_config:
-                    pipeline_config = current_config
-                    preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
-                    web_control.push_config(current_config) if web_control else None
-                if trackbar_ui:
-                    trackbar_ui.render_labels(current_config)
-                pipeline_frame = _preprocess_frame(frame_packet, preprocessor, pipeline_config, args)
-            last_pipeline_frame = pipeline_frame
-
             if not _stepped:
                 seg_result = segment_worker.result_nowait()
                 if seg_result is not None:
