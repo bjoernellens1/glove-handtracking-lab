@@ -558,10 +558,12 @@ def _run_keypoints(
 ):
     if hand_tracker is None:
         return None
-    if args.keypoints_input == "masked-crop" and roi_crop is not None:
-        return hand_tracker.detect(roi_crop.masked_image, int(frame.timestamp_ms))
-    if args.keypoints_input == "raw-crop" and roi_crop is not None:
-        return hand_tracker.detect(roi_crop.image, int(frame.timestamp_ms))
+    if args.keypoints_input == "masked-crop":
+        return hand_tracker.detect(roi_crop.masked_image, int(frame.timestamp_ms)) if roi_crop is not None else None
+    if args.keypoints_input == "raw-crop":
+        return hand_tracker.detect(roi_crop.image, int(frame.timestamp_ms)) if roi_crop is not None else None
+    if args.keypoints_input in ("full-frame", "processed-frame"):
+        return hand_tracker.detect(frame.processed_bgr, int(frame.timestamp_ms))
     return hand_tracker.detect(frame.processed_bgr, int(frame.timestamp_ms))
 
 
