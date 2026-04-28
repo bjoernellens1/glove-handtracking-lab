@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from time import perf_counter
 from typing import Any
 
@@ -17,7 +18,15 @@ log = logging.getLogger(__name__)
 
 
 class AsyncSegmentationWorker:
-    """Single-model SAM worker. Jobs are dropped while a refresh is still running."""
+    """Single-model GPU-inference worker.
+
+    One model instance per process — this worker is the SOLE owner of GPU
+    inference.  No other thread (including the main thread) may create
+    or use a SAM/DINO/SAM3-family model instance.
+
+    The worker thread is non-daemon to prevent abrupt GPU-kernel kills
+    at process exit, and stop() blocks until inference finishes.
+    """
 
     def __init__(
         self,
@@ -51,6 +60,7 @@ class AsyncSegmentationWorker:
         self._busy = threading.Event()
         self._disabled = threading.Event()
         self._thread: threading.Thread | None = None
+        self._segmenter: Any = None
         self.dropped_jobs = 0
         self.completed_jobs = 0
 
@@ -60,17 +70,19 @@ class AsyncSegmentationWorker:
         if self._thread is not None:
             return
         self._busy.set()
-        self._thread = threading.Thread(target=self._run, name="segmentation-worker", daemon=True)
+        # Non-daemon: prevent abrupt GPU-kernel kill at process exit.
+        self._thread = threading.Thread(target=self._run, name="segmentation-worker", daemon=False)
         self._thread.start()
 
     def stop(self) -> None:
+        """Signal stop and wait for GPU inference to finish cleanly."""
         self._stop.set()
         try:
             self._jobs.put_nowait(None)
         except queue.Full:
             pass
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
+            self._thread.join()
 
     def submit(self, job: SegmentationJob) -> bool:
         if self.segmenter_name == "none" or self._disabled.is_set():
@@ -84,6 +96,35 @@ class AsyncSegmentationWorker:
         except queue.Full:
             self.dropped_jobs += 1
             return False
+
+    def run_blocking(self, job: SegmentationJob) -> SegmentationJobResult | None:
+        """Submit a job and block until the result is ready.
+
+        Used for synchronous stepping — the main thread pauses until
+        the GPU worker finishes processing this single frame.  No
+        second model instance is created; the worker's existing
+        model handles the request.
+
+        Returns ``None`` if the segmenter is disabled or not started.
+        """
+        if self._disabled.is_set() or self.segmenter_name == "none":
+            return None
+        # Drain any stale queued results
+        while True:
+            try:
+                self._results.get_nowait()
+            except queue.Empty:
+                break
+        # Wait for worker to finish current job
+        while self._busy.is_set():
+            time.sleep(0.01)
+        self._jobs.put_nowait(job)
+        # Wait for result
+        try:
+            return self._results.get(timeout=120.0)
+        except queue.Empty:
+            log.error("blocking segmentation timed out after 120 s")
+            return None
 
     def result_nowait(self) -> SegmentationJobResult | None:
         latest: SegmentationJobResult | None = None

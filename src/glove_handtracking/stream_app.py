@@ -201,6 +201,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache-text-embeds", action="store_true", help="Try prompt embedding cache.")
     parser.add_argument("--sam-fallback-to-cpu", action="store_true", help="Allow CPU fallback for SAM backends.")
     parser.add_argument("--force-segmentation", action="store_true", help="Run segmentation on every stepped frame regardless of keyframe logic.")
+    parser.add_argument("--frame-buffer-size", type=int, default=None, help="Max stepped frames in ring buffer. Auto: 30 for SAM, 200 else.")
     parser.add_argument("--segment-min-area", type=int, default=700)
     parser.add_argument("--segment-top-k", type=int, default=3)
     parser.add_argument("--segment-refresh", type=int, default=None, help="Keyframe interval.")
@@ -266,6 +267,13 @@ def main() -> None:
     config = load_config(args.config)
     pipeline_config = _with_process_size(config, args.process_width, args.process_height)
     preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
+
+    # Warn about mixing OpenCL and SAM ROCm inference
+    if args.preprocess_backend == "opencv-opencl" and args.segmenter.startswith(("sam3", "sam3-")):
+        log.warning(
+            "Mixing OpenCL preprocessing with SAM GPU inference may cause ROCm conflicts. "
+            "Use --preprocess-backend opencv-cpu when debugging GPU crashes."
+        )
 
     web_server = None
     web_control = None
@@ -343,10 +351,9 @@ def main() -> None:
 
     # Frame stepping state
     step_request = 0  # -1 = back, 0 = none, +1 = forward
-    frame_buffer = FrameBuffer(maxlen=200)
-
-    # Direct reference to segmenter for sync stepping
-    segmenter = None  # populated on first sync call via create_segmenter
+    frame_buffer = FrameBuffer(maxlen=args.frame_buffer_size or (
+        30 if args.segmenter.startswith(("sam3", "sam3-")) else 200
+    ))
 
     try:
         while not stop_requested:
@@ -389,12 +396,18 @@ def main() -> None:
                     last_pipeline_frame = pipeline_frame
                     step_request = 0
                     _stepped = True
-                    # Run sync segmentation for this stepped frame
-                    segmentation = _step_segment_sync(
-                        segmenter, pipeline_frame, args, pipeline_config, prompts, segment_worker.torch_device,
-                        segment_worker.torch_dtype, segment_worker.sam_model, segment_worker.provider_names,
-                        segment_worker.cache_text_embeds, segment_worker.fallback_to_cpu, segment_worker.top_k,
-                    )
+                    # Run segmentation for the stepped frame.
+                    # For GPU backends: route through the worker (one model instance).
+                    # For hsv-glove: run sync (no GPU model, instant).
+                    if args.segmenter == "hsv-glove":
+                        segmentation = _step_segmentation_hsv(pipeline_frame, args, pipeline_config)
+                    elif segment_worker.segmenter_name != "none":
+                        blocking_result = segment_worker.run_blocking(
+                            _build_segmentation_job(pipeline_frame, args)
+                        )
+                        segmentation = blocking_result.segmentation if blocking_result else None
+                    else:
+                        segmentation = None
                     if segmentation is not None:
                         active_segmentation = tracker.refresh(pipeline_frame.processed_bgr, segmentation)
                 else:
@@ -848,95 +861,16 @@ def _combined_mask(segmentation: SegmentationResult, shape: tuple[int, int]) -> 
     return mask
 
 
-def _step_segment_sync(
-    segmenter: Any,
+def _step_segmentation_hsv(
     frame: PipelineFrame,
     args: argparse.Namespace,
     config: dict[str, Any],
-    prompts: list[str],
-    torch_device: str,
-    torch_dtype: str,
-    sam_model: str | None,
-    provider_names: list[str],
-    cache_text_embeds: bool,
-    fallback_to_cpu: bool,
-    top_k: int,
 ) -> SegmentationResult | None:
-    """Run segmentation synchronously for a stepped (paused) frame."""
-    if args.segmenter == "none":
-        return None
-    if args.segmenter == "hsv-glove":
-        from glove_handtracking.segmentation.hsv_segmenter import HsvGloveSegmenter
+    """Run synchronous HSV segmentation for a stepped frame (no GPU model)."""
+    from glove_handtracking.segmentation.hsv_segmenter import HsvGloveSegmenter
 
-        seg = HsvGloveSegmenter(config=config, min_area=args.segment_min_area)
-        return seg.segment(frame.processed_bgr)
-    # SAM-family: lazy-create or reuse
-    if segmenter is None:
-        from glove_handtracking.segmentation import create_segmenter
-
-        lazy_seg = create_segmenter(
-            name=args.segmenter,
-            config=config,
-            min_area=args.segment_min_area,
-            prompts=prompts,
-            sam_model=sam_model,
-            provider_names=provider_names,
-            torch_device=torch_device,
-            torch_dtype=torch_dtype,
-            cache_text_embeds=cache_text_embeds,
-            fallback_to_cpu=fallback_to_cpu,
-            top_k=top_k,
-        )
-    else:
-        lazy_seg = segmenter
-
-    if lazy_seg is None:
-        return None
-
-    seg_image = frame.process_bgr if args.segment_source == "process" else frame.processed_bgr
-    source_h, source_w = seg_image.shape[:2]
-    seg_w = args.segment_width or source_w
-    seg_h = args.segment_height or int(source_h * (seg_w / source_w))
-    if seg_w != source_w or seg_h != source_h:
-        seg_image = cv2.resize(seg_image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
-    scale_x = source_w / seg_image.shape[1]
-    scale_y = source_h / seg_image.shape[0]
-
-    # Dispatch based on stateful vs stateless
-    if getattr(lazy_seg, "is_stateful_video", False):
-        # For stepped frames, always re-initialise (backward-safe).
-        # When stepping forward from paused play, this costs one
-        # init call but ensures correct state.
-        segmentation = lazy_seg.initialize(seg_image)
-    else:
-        segmentation = lazy_seg.segment(seg_image)
-
-    segmentation = _limit_segments(segmentation, top_k)
-    segmentation = _scale_segmentation_simple(segmentation, (source_h, source_w), scale_x, scale_y)
-    return segmentation
-
-
-def _scale_segmentation_simple(
-    segmentation: SegmentationResult | None, output_shape: tuple[int, int],
-    scale_x: float, scale_y: float,
-) -> SegmentationResult | None:
-    """Scale segments back to source resolution (inline, no job packet)."""
-    if segmentation is None or (abs(scale_x - 1.0) < 1e-9 and abs(scale_y - 1.0) < 1e-9):
-        return segmentation
-    height, width = output_shape
-    scaled = []
-    for segment in segmentation.segments:
-        mask = cv2.resize(segment.mask, (width, height), interpolation=cv2.INTER_NEAREST)
-        x, y, w, h = segment.bbox
-        scaled.append(Segment(
-            mask=mask,
-            bbox=(int(round(x * scale_x)), int(round(y * scale_y)),
-                  max(1, int(round(w * scale_x))), max(1, int(round(h * scale_y)))),
-            area=int(mask.sum() // 255),
-            confidence=segment.confidence,
-            label=segment.label,
-        ))
-    return SegmentationResult(segments=scaled)
+    seg = HsvGloveSegmenter(config=config, min_area=args.segment_min_area)
+    return seg.segment(frame.processed_bgr)
 
 
 def _handle_web_commands(
