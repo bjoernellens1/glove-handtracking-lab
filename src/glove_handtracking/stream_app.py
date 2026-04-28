@@ -38,6 +38,7 @@ from glove_handtracking.segmentation.models import Segment
 from glove_handtracking.segmentation.roi import extract_roi, map_normalized_landmarks_to_frame
 from glove_handtracking.segmentation.tracking import TemporalMaskTracker
 from glove_handtracking.stream_capture import AsyncOpenCvCapture, FramePacket, repo_root
+from glove_handtracking.ui_trackbars import TrackbarUI
 from glove_handtracking.visualization import (
     draw_landmarks,
     fit_width,
@@ -280,6 +281,13 @@ def main() -> None:
     )
     tracker = TemporalMaskTracker()
     hand_tracker = None if args.no_tracker else HandTracker(args.model, pipeline_config, mode="video")
+    # Trackbar tuning UI for OpenCV display mode (mirrors app.py controls).
+    opencv_display = args.display_mode in {"opencv", "both"}
+    trackbar_ui = TrackbarUI(
+        config.get("ui", {}).get("trackbars_name", "tuning"),
+        config,
+        visible=opencv_display,
+    ) if opencv_display else None
     fps = FpsMeter()
     profiler = StageProfiler()
     paused = False
@@ -318,6 +326,14 @@ def main() -> None:
                 continue
 
             with profiler.stage("preprocess"):
+                # Read live trackbar config before preprocessing.
+                current_config = trackbar_ui.read_config() if trackbar_ui else pipeline_config
+                if trackbar_ui and current_config is not pipeline_config:
+                    pipeline_config = current_config
+                    preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
+                    web_control.push_config(current_config) if web_control else None
+                if trackbar_ui:
+                    trackbar_ui.render_labels(current_config)
                 pipeline_frame = _preprocess_frame(frame_packet, preprocessor, pipeline_config, args)
             last_pipeline_frame = pipeline_frame
 
@@ -518,6 +534,51 @@ def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> Segm
     if top_k > 0:
         segments = segments[:top_k]
     return SegmentationResult(segments)
+
+
+# ---------------------------------------------------------------------------
+# Bounding-box helpers for segment selection (ported from app.py)
+# ---------------------------------------------------------------------------
+
+
+def _parse_rect(value: str | None) -> tuple[int, int, int, int] | None:
+    if not value:
+        return None
+    parts = [int(p.strip()) for p in value.split(",")]
+    return tuple(parts[:4])  # type: ignore[return-value]
+
+
+def _parse_point(value: str | None) -> tuple[int, int] | None:
+    if not value:
+        return None
+    parts = [int(p.strip()) for p in value.split(",")]
+    return (parts[0], parts[1])
+
+
+def _bbox_intersects(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+def _intersection_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1 = max(ax, bx)
+    y1 = max(ay, by)
+    x2 = min(ax + aw, bx + bw)
+    y2 = min(ay + ah, by + bh)
+    return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+def _center_distance(bbox: tuple[int, int, int, int], point: tuple[int, int]) -> float:
+    cx = bbox[0] + bbox[2] / 2
+    cy = bbox[1] + bbox[3] / 2
+    return (cx - point[0]) ** 2 + (cy - point[1]) ** 2
+
+
+def _bbox_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
+    return (bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2)
 
 
 def _select_segment(segmentation: SegmentationResult | None, args: argparse.Namespace) -> Segment | None:
