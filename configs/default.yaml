@@ -9,7 +9,7 @@ preprocessing:
     width: 0
     height: 0
   hsv:
-    hue_shift: 0
+    hue_shift: 76 #0
     saturation_percent: 100
     value_percent: 100
   contrast_percent: 100
