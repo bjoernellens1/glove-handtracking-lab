@@ -117,6 +117,9 @@ class AsyncSegmentationWorker:
             return
         self._busy.clear()
 
+        is_video_tracker = getattr(segmenter, "name", None) == "sam3-video"
+        video_initialized = False
+
         while not self._stop.is_set():
             job = self._jobs.get()
             if job is None:
@@ -124,7 +127,16 @@ class AsyncSegmentationWorker:
             self._busy.set()
             start = perf_counter()
             try:
-                segmentation = segmenter.segment(job.image_bgr) if segmenter else None
+                if is_video_tracker:
+                    # Stateful video tracker: owns session memory across frames.
+                    # First call = initialize; subsequent calls = step.
+                    if not video_initialized:
+                        segmentation = segmenter.initialize(job.image_bgr)
+                        video_initialized = True
+                    else:
+                        segmentation = segmenter.step(job.image_bgr)
+                else:
+                    segmentation = segmenter.segment(job.image_bgr) if segmenter else None
                 segmentation = _limit_segments(_scale_segmentation(segmentation, job), self.top_k)
                 elapsed_ms = (perf_counter() - start) * 1000.0
                 self.completed_jobs += 1
@@ -146,6 +158,9 @@ class AsyncSegmentationWorker:
             except Exception as exc:
                 elapsed_ms = (perf_counter() - start) * 1000.0
                 log.exception("segmentation failed")
+                # On failure in video tracker, reset so next keyframe re-initializes.
+                if is_video_tracker:
+                    video_initialized = False
                 self._publish(
                     SegmentationJobResult(
                         frame_id=job.frame_id,

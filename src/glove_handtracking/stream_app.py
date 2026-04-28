@@ -30,10 +30,11 @@ from glove_handtracking.runtime.device import (
     normalize_torch_device,
     torch_runtime_info,
 )
+from glove_handtracking.segmentation import SegmentationResult
 from glove_handtracking.runtime.logging import configure_logging, startup_panel, timing_table
 from glove_handtracking.runtime.profiling import StageProfiler
 from glove_handtracking.runtime.queues import LatestQueue
-from glove_handtracking.segmentation.models import Segment, SegmentationResult
+from glove_handtracking.segmentation.models import Segment
 from glove_handtracking.segmentation.roi import extract_roi, map_normalized_landmarks_to_frame
 from glove_handtracking.segmentation.tracking import TemporalMaskTracker
 from glove_handtracking.stream_capture import AsyncOpenCvCapture, FramePacket, repo_root
@@ -144,7 +145,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--segmenter",
-        choices=["none", "hsv-glove", "sam3", "sam3-lite-text-l", "efficientsam3"],
+        choices=[
+            "none",
+            "hsv-glove",
+            "sam3",
+            "sam3-video",
+            "sam3-lite-text-l",
+            "sam3-image",
+            "efficientsam3",
+        ],
         default="none",
     )
     parser.add_argument("--segment-prompts", default="blue glove", help="Comma-separated prompt text.")
@@ -186,7 +195,13 @@ def main() -> None:
     torch_dtype = dtype_label(args.torch_dtype, torch_device)
     args.segment_refresh = _default_refresh(args.segmenter, args.segment_refresh)
     prompts = [item.strip() for item in args.segment_prompts.split(",") if item.strip()]
-    if len(prompts) > 1 and args.segmenter in {"sam3", "sam3-lite-text-l", "efficientsam3"}:
+    if len(prompts) > 1 and args.segmenter in {
+        "sam3",
+        "sam3-video",
+        "sam3-lite-text-l",
+        "sam3-image",
+        "efficientsam3",
+    }:
         log.warning("multiple prompts currently cost multiple prompt paths; prefer one prompt for live mode")
 
     session_dir = ensure_session_dirs(args.save_session)
@@ -395,7 +410,9 @@ def _default_refresh(segmenter: str, value: int | None) -> int:
         "none": 1,
         "hsv-glove": 1,
         "sam3": 90,
+        "sam3-video": 90,
         "sam3-lite-text-l": 60,
+        "sam3-image": 60,
         "efficientsam3": 120,
     }.get(segmenter, 60)
 

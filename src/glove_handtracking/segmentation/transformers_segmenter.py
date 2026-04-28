@@ -10,8 +10,29 @@ from PIL import Image
 from glove_handtracking.segmentation.models import Segment, SegmentationResult
 
 
-class TransformersPromptSegmenter:
-    name = "transformers-prompt"
+class Sam3ImageSegmenter:
+    """
+    Image-style SAM3 segmenter using Sam3ForMediaForegroundSegmentation.
+
+    This is a **stateless** segmenter: each call to ``segment()`` produces
+    masks for a single image given text prompts. There is no video memory,
+    temporal propagation, or tracking state.
+
+    This is the correct backend for:
+    - single-frame debugging
+    - initial object discovery / bootstrapping
+    - periodic re-detection to repair a video tracker's state
+    - benchmark comparison
+
+    It is NOT suitable as the primary live-video tracker — use
+    ``Sam3VideoSegmenter`` for that.
+
+    Raises ``RuntimeError`` if loaded with a video-model checkpoint
+    (``model_type == "sam3_video"``), which must be used with
+    ``Sam3VideoSegmenter`` instead.
+    """
+
+    name = "sam3-image"
 
     def __init__(
         self,
@@ -151,10 +172,10 @@ class TransformersPromptSegmenter:
         architecture_names = set(getattr(self.model_config, "architectures", []) or [])
         if model_type == "sam3_video" or "Sam3VideoModel" in architecture_names:
             raise RuntimeError(
-                "The configured SAM3 checkpoint is a video model and requires a Transformers "
-                "inference_session. The current streaming segmenter supports image text-prompt "
-                "models only. Use --segmenter sam3-lite-text-l for the Transformers image path, "
-                "or add a dedicated SAM3 video-session backend before using this checkpoint."
+                "The configured SAM3 checkpoint is a video model and requires a "
+                "stateful inference_session. The current segmenter supports image-style "
+                "text-prompt models only. Use --segmenter sam3-video for the video path, "
+                "or use --segmenter sam3-image for the image-style fallback/repair path."
             )
 
     @staticmethod

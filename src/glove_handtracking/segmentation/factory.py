@@ -4,10 +4,8 @@ from typing import Any
 
 from glove_handtracking.segmentation.hsv_segmenter import HsvGloveSegmenter
 from glove_handtracking.segmentation.efficientsam3_segmenter import EfficientSam3Segmenter
-from glove_handtracking.segmentation.transformers_segmenter import (
-    TransformersPromptSegmenter,
-    repo_default_model_dir,
-)
+from glove_handtracking.segmentation.transformers_segmenter import Sam3ImageSegmenter
+from glove_handtracking.segmentation.sam3_video_segmenter import Sam3VideoSegmenter
 
 
 def create_segmenter(
@@ -20,32 +18,44 @@ def create_segmenter(
     torch_device: str = "auto",
     cache_text_embeds: bool = False,
     fallback_to_cpu: bool = False,
-):
+) -> Any:
     if name == "none":
         return None
     if name == "hsv-glove":
         return HsvGloveSegmenter(config=config, min_area=min_area)
-    if name in ("sam3", "sam3-lite-text-l"):
-        repo_id = {
-            "sam3": "facebook/sam3",
-            "sam3-lite-text-l": "yonigozlan/sam3-litetext-l",
-        }[name]
-        return TransformersPromptSegmenter(
-            model_path=sam_model or repo_default_model_dir(repo_id),
+
+    # sam3 / sam3-video → facebook/sam3 (video model, stateful tracking)
+    if name in ("sam3", "sam3-video"):
+        repo_id = "facebook/sam3"
+        return Sam3VideoSegmenter(
+            model_path=sam_model or _repo_default_model_dir(repo_id),
+            prompts=prompts,
+            device=_resolve_torch_device(torch_device, provider_names),
+            min_area=min_area,
+        )
+
+    # sam3-image / sam3-lite-text-l → transformers image-style segmenters
+    if name in ("sam3-lite-text-l", "sam3-image"):
+        repo_id = "yonigozlan/sam3-litetext-l"
+        return Sam3ImageSegmenter(
+            model_path=sam_model or _repo_default_model_dir(repo_id),
             prompts=prompts,
             device=_resolve_torch_device(torch_device, provider_names),
             min_area=min_area,
             cache_text_embeds=cache_text_embeds,
         )
+
+    # efficientsam3 → local sam3 package (separate ROCm-aware implementation)
     if name == "efficientsam3":
         repo_id = "Simon7108528/EfficientSAM3"
         return EfficientSam3Segmenter(
-            model_path=sam_model or repo_default_model_dir(repo_id),
+            model_path=sam_model or _repo_default_model_dir(repo_id),
             prompts=prompts,
             device=_resolve_torch_device(torch_device, provider_names),
             min_area=min_area,
             fallback_to_cpu=fallback_to_cpu,
         )
+
     raise ValueError(f"Unknown segmenter: {name}")
 
 
@@ -55,3 +65,9 @@ def _resolve_torch_device(torch_device: str, provider_names: list[str]) -> str:
     if "rocm" in provider_names or "migraphx" in provider_names:
         return "rocm"
     return "auto"
+
+
+def _repo_default_model_dir(repo_id: str) -> str:
+    from pathlib import Path
+
+    return str(Path("models/hf") / repo_id.replace("/", "_"))

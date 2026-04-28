@@ -98,7 +98,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--segmenter",
-        choices=["none", "hsv-glove", "sam3", "sam3-lite-text-l", "efficientsam3"],
+        choices=[
+            "none",
+            "hsv-glove",
+            "sam3",
+            "sam3-video",
+            "sam3-lite-text-l",
+            "sam3-image",
+            "efficientsam3",
+        ],
         default="none",
         help="Segmentation backend before keypoint tracking.",
     )
