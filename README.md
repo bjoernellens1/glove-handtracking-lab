@@ -19,18 +19,25 @@ uv sync                    # install all project deps from pyproject.toml
 ### 2. ROCm PyTorch (required for SAM3 backends — AMD GPUs only)
 
 `torch`, `torchvision`, `triton`, `timm`, and `iopath` are **not** listed in `pyproject.toml`
-because they are platform-specific. On AMD ROCm, install them manually:
+because they are platform-specific. On AMD ROCm:
 
 ```bash
-# ROCm PyTorch nightly (stable index serves CUDA builds now)
-uv pip install torch torchvision --index-url https://download.pytorch.org/whl/nightly/rocm7.1/
+# Step 1: ROCm PyTorch + torchvision + iopath from the nightly index
+uv pip install torch torchvision iopath \
+  --index-url https://download.pytorch.org/whl/nightly/rocm7.1/
 
-# ROCm Triton
-uv pip install triton --index-url https://download.pytorch.org/whl/pytorch-triton-rocm/
+# Step 2: ROCm Triton
+uv pip install triton \
+  --index-url https://download.pytorch.org/whl/pytorch-triton-rocm/
 
-# Other deps needed by SAM/EfficientSAM3
-uv pip install timm iopath
+# Step 3: timm WITHOUT its torch dependency (torch already ROCm)
+uv pip install timm --no-deps
 ```
+
+**Why `--no-deps` on timm?** `timm` declares `torch` as a dependency. If resolved from
+standard PyPI, that pulls CUDA torch and all `nvidia-*` packages, overwriting the
+ROCm build installed in step 1. `--no-deps` skips the dependency resolution
+and uses the already-installed ROCm torch.
 
 Verify ROCm is active:
 
@@ -38,10 +45,11 @@ Verify ROCm is active:
 uv run python -c "import torch; print('HIP:', torch.version.hip); print(torch.cuda.get_device_name(0))"
 ```
 
-Expected output: `HIP: 7.x.xxxxx` with your GPU name (e.g. `Radeon 8060S Graphics`).
+Expected: `HIP: 7.x.xxxxx` with `Radeon 8060S Graphics` (or your GPU name).
 
-**Important:** Do NOT run `uv sync` after manually installing these ROCm packages —
-it will replace them with PyPI CUDA builds.
+**Important:** Running `uv sync` after these manual installs will **not** break ROCm
+torch because `timm`/`iopath`/`torch` are no longer tracked in `pyproject.toml`.
+`uv sync` only manages packages listed as dependencies.
 
 ### 3. Download models
 
