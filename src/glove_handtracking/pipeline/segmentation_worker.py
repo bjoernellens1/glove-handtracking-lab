@@ -189,7 +189,7 @@ class AsyncSegmentationWorker:
                             video_initialized = False
                 else:
                     segmentation = segmenter.segment(job.image_bgr) if segmenter else None
-                segmentation = _limit_segments(_scale_segmentation(segmentation, job), self.top_k)
+                segmentation = _limit_segments(_remap_segmentation(segmentation, job), self.top_k)
                 elapsed_ms = (perf_counter() - start) * 1000.0
                 self.completed_jobs += 1
                 count = len(segmentation.segments) if segmentation else 0
@@ -239,30 +239,56 @@ class AsyncSegmentationWorker:
 def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> SegmentationResult | None:
     if segmentation is None:
         return None
-    segments = sorted(segmentation.segments, key=lambda item: item.confidence * max(1, item.area), reverse=True)
+    segments = sorted(
+        segmentation.segments,
+        key=lambda item: item.confidence * max(1, item.area),
+        reverse=True,
+    )
     if top_k > 0:
         segments = segments[:top_k]
     return SegmentationResult(segments)
 
 
-def _scale_segmentation(segmentation: SegmentationResult | None, job: SegmentationJob) -> SegmentationResult | None:
-    if segmentation is None or (abs(job.scale_x - 1.0) < 1e-9 and abs(job.scale_y - 1.0) < 1e-9):
+def _remap_segmentation(segmentation: SegmentationResult | None, job: SegmentationJob) -> SegmentationResult | None:
+    """Remap segmentation results from ROI/local coordinates to full-frame coordinates.
+
+    Handles both:
+    - Scale remapping (when image was resized before segmentation)
+    - Offset remapping (when a cropped ROI was segmented)
+    """
+    if segmentation is None:
+        return None
+
+    needs_scale = abs(job.scale_x - 1.0) > 1e-9 or abs(job.scale_y - 1.0) > 1e-9
+    needs_offset = job.roi_offset_x != 0 or job.roi_offset_y != 0
+
+    if not needs_scale and not needs_offset:
         return segmentation
+
     output_h, output_w = job.output_shape
     scaled: list[Segment] = []
     for segment in segmentation.segments:
-        mask = cv2.resize(segment.mask, (output_w, output_h), interpolation=cv2.INTER_NEAREST)
+        # Remap mask to full-frame size
+        if needs_scale:
+            mask = cv2.resize(segment.mask, (output_w, output_h), interpolation=cv2.INTER_NEAREST)
+        else:
+            mask = segment.mask
+
+        # Remap bbox: first apply scale, then offset
         x, y, w, h = segment.bbox
-        bbox = (
-            int(round(x * job.scale_x)),
-            int(round(y * job.scale_y)),
-            max(1, int(round(w * job.scale_x))),
-            max(1, int(round(h * job.scale_y))),
-        )
+        if needs_scale:
+            x = int(round(x * job.scale_x))
+            y = int(round(y * job.scale_y))
+            w = max(1, int(round(w * job.scale_x)))
+            h = max(1, int(round(h * job.scale_y)))
+
+        x = x + job.roi_offset_x
+        y = y + job.roi_offset_y
+
         scaled.append(
             Segment(
                 mask=mask,
-                bbox=bbox,
+                bbox=(x, y, w, h),
                 area=int(mask.sum() // 255),
                 confidence=segment.confidence,
                 label=segment.label,

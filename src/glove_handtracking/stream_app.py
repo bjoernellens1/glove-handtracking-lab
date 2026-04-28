@@ -232,6 +232,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--roi-expand", type=float, default=0.45)
     parser.add_argument("--roi-size", type=int, default=256)
     parser.add_argument(
+        "--roi-sam-feeding",
+        action="store_true",
+        help="Feed only a cropped ROI to SAM3 instead of the full frame. Uses the current "
+        "tracked segment bbox as the ROI, expanded by --roi-sam-expand. This reduces SAM3 "
+        "input size and improves inference speed, especially on ROCm.",
+    )
+    parser.add_argument(
+        "--roi-sam-expand",
+        type=float,
+        default=1.5,
+        help="Expansion factor for the ROI crop fed to SAM3 when --roi-sam-feeding is active. "
+        "1.0 = tight bbox, 2.0 = double the bbox size.",
+    )
+    parser.add_argument(
         "--keypoints-input",
         choices=["full-frame", "processed-frame", "raw-crop", "masked-crop"],
         default="masked-crop",
@@ -345,6 +359,7 @@ def main() -> None:
     active_segmentation: SegmentationResult | None = None
     last_segment_result_frame = -1
     last_sam_error: str | None = None
+    tracking_lost_frames = 0  # consecutive frames where temporal tracking failed
 
     capture.start()
     segment_worker.start()
@@ -456,7 +471,8 @@ def main() -> None:
 
                 with profiler.stage("segment_submit_track"):
                     if _should_submit_segmentation(args, pipeline_frame.frame_id, segment_worker, active_segmentation):
-                        segment_worker.submit(_build_segmentation_job(pipeline_frame, args))
+                        seg_job = _build_segmentation_job(pipeline_frame, args, active_segmentation)
+                        segment_worker.submit(seg_job)
                     if args.segmenter == "none":
                         active_segmentation = None
                     elif args.segment_mode == "every-frame":
@@ -465,6 +481,26 @@ def main() -> None:
                         tracked = tracker.track(pipeline_frame.processed_bgr)
                         if tracked is not None:
                             active_segmentation = _limit_segments(tracked, args.segment_top_k)
+                            tracking_lost_frames = 0
+                        else:
+                            tracking_lost_frames += 1
+                            if tracking_lost_frames >= 10:
+                                # Tracking has been lost for too many frames.
+                                # Set confidence to negative so the visualization
+                                # shows the stale mask as clearly unreliable.
+                                if active_segmentation is not None:
+                                    stale_segs = []
+                                    for s in active_segmentation.segments:
+                                        stale_segs.append(
+                                            Segment(
+                                                mask=s.mask,
+                                                bbox=s.bbox,
+                                                area=s.area,
+                                                confidence=-abs(s.confidence),
+                                                label=s.label,
+                                            )
+                                        )
+                                    active_segmentation = SegmentationResult(stale_segs)
 
             with profiler.stage("roi_keypoints"):
                 selected = _select_segment(active_segmentation, args)
@@ -495,6 +531,7 @@ def main() -> None:
                     paused,
                     last_segment_result_frame,
                     last_sam_error,
+                    tracking_lost_frames=tracking_lost_frames,
                 )
                 last_visual = visual
 
@@ -509,6 +546,9 @@ def main() -> None:
                 "segments": len(active_segmentation.segments) if active_segmentation else 0,
                 "last_segment_result_frame": last_segment_result_frame,
                 "last_sam_error": last_sam_error,
+                "tracking_lost": tracking_lost_frames > 0,
+                "tracking_lost_frames": tracking_lost_frames,
+                "roi_sam_feeding": args.roi_sam_feeding,
                 "keypoints": summarize_result(keypoint_result) if keypoint_result is not None else {},
             }
             if web_publisher is not None:
@@ -607,22 +647,66 @@ def _resize_to(image: np.ndarray, width: int | None, height: int | None) -> np.n
     return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
 
 
-def _build_segmentation_job(frame: PipelineFrame, args: argparse.Namespace) -> SegmentationJob:
+def _build_segmentation_job(
+    frame: PipelineFrame,
+    args: argparse.Namespace,
+    active_segmentation: SegmentationResult | None = None,
+) -> SegmentationJob:
+    """Build a segmentation job, optionally cropping to an ROI for efficiency.
+
+    When ``--roi-sam-feeding`` is active and an active segmentation (tracked
+    mask) exists, the frame is cropped to the segment's expanded bounding box
+    before being sent to the segmenter.  The resulting masks are remapped back
+    to full-frame coordinates in the worker via ``roi_offset_*``.
+    """
     image = frame.process_bgr if args.segment_source == "process" else frame.processed_bgr
     source_h, source_w = image.shape[:2]
-    seg_w = args.segment_width or source_w
-    seg_h = args.segment_height or int(source_h * (seg_w / source_w))
-    if seg_w != source_w or seg_h != source_h:
-        segment_image = cv2.resize(image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
+
+    roi_offset_x = 0
+    roi_offset_y = 0
+    crop_image = image
+
+    # ROI-based SAM feeding: crop frame to expanded segment bbox
+    if args.roi_sam_feeding and active_segmentation is not None and active_segmentation.segments:
+        # Use the highest-confidence segment for cropping
+        best_seg = max(
+            active_segmentation.segments,
+            key=lambda s: s.confidence * max(1, s.area),
+        )
+        bx, by, bw, bh = best_seg.bbox
+        # Expand the crop region
+        expand = max(1.0, args.roi_sam_expand)
+        pad_x = int(bw * (expand - 1.0) / 2)
+        pad_y = int(bh * (expand - 1.0) / 2)
+        cx1 = max(0, bx - pad_x)
+        cy1 = max(0, by - pad_y)
+        cx2 = min(source_w, bx + bw + pad_x)
+        cy2 = min(source_h, by + bh + pad_y)
+        # Ensure minimum crop size
+        crop_w = max(64, cx2 - cx1)
+        crop_h = max(64, cy2 - cy1)
+        crop_image = image[cy1 : cy1 + crop_h, cx1 : cx1 + crop_w]
+        roi_offset_x = cx1
+        roi_offset_y = cy1
+
+    seg_w = args.segment_width or crop_image.shape[1]
+    seg_h = args.segment_height or int(crop_image.shape[0] * (seg_w / max(1, crop_image.shape[1])))
+    if seg_w != crop_image.shape[1] or seg_h != crop_image.shape[0]:
+        segment_image = cv2.resize(crop_image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
     else:
-        segment_image = image
+        segment_image = crop_image
+
+    # When ROI feeding is active, output_shape must be the full-frame size
+    # so that remapping works correctly.
     return SegmentationJob(
         frame_id=frame.frame_id,
         timestamp_ms=frame.timestamp_ms,
         image_bgr=segment_image,
         output_shape=(source_h, source_w),
-        scale_x=source_w / segment_image.shape[1],
-        scale_y=source_h / segment_image.shape[0],
+        scale_x=source_w / max(1, segment_image.shape[1]),
+        scale_y=source_h / max(1, segment_image.shape[0]),
+        roi_offset_x=roi_offset_x,
+        roi_offset_y=roi_offset_y,
     )
 
 
@@ -636,7 +720,12 @@ def _should_submit_segmentation(
         return False
     if args.force_segmentation or args.segment_mode == "every-frame":
         return True
-    return current is None or frame_id % args.segment_refresh == 0
+    if current is None:
+        return True
+    # Force re-segmentation if all tracked segments are stale (tracking lost).
+    if current.segments and all(s.confidence < 0 for s in current.segments):
+        return True
+    return frame_id % args.segment_refresh == 0
 
 
 def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> SegmentationResult | None:
@@ -707,18 +796,22 @@ def _select_segment(segmentation: SegmentationResult | None, args: argparse.Name
         return None
     if args.segmenter == "none":
         return None
+    # Filter out stale segments (negative confidence = tracking lost)
+    fresh = [s for s in segmentation.segments if s.confidence >= 0]
+    if not fresh:
+        return None
     roi = _parse_rect(args.segment_roi)
     point = _parse_point(args.segment_point)
     mode = args.segment_select
-    candidates = list(segmentation.segments)
+    candidates = list(fresh)
     if roi is not None:
         candidates = [s for s in candidates if _bbox_intersects(s.bbox, roi)]
         if not candidates:
-            candidates = list(segmentation.segments)
+            candidates = list(fresh)
     if mode == "largest-in-roi" and roi is not None:
         return max(candidates, key=lambda s: _intersection_area(s.bbox, roi)) if candidates else None
     if mode == "nearest-point" or point is not None:
-        target = point or (segmentation.segments[0].bbox[0] + 100, segmentation.segments[0].bbox[1] + 100)
+        target = point or (fresh[0].bbox[0] + 100, fresh[0].bbox[1] + 100)
         return min(candidates, key=lambda s: _center_distance(s.bbox, target)) if candidates else None
     if mode == "lower-half":
         return max(candidates, key=lambda s: (_bbox_center(s.bbox)[1], s.area)) if candidates else None
@@ -756,21 +849,40 @@ def _visualize(
     paused: bool,
     last_segment_result_frame: int,
     last_sam_error: str | None,
+    tracking_lost_frames: int = 0,
 ) -> np.ndarray:
     view = frame.processed_bgr.copy()
+
+    # Detect whether tracking is lost (stale mask with negative confidence)
+    tracking_lost = False
+    if segmentation is not None and segmentation.segments:
+        for seg in segmentation.segments:
+            if seg.confidence < 0:
+                tracking_lost = True
+                break
+
     if segmentation is not None:
         combined = _combined_mask(segmentation, view.shape[:2])
         view = overlay_mask(view, combined, 35, enabled=True)
         for segment in segmentation.segments:
             x, y, w, h = segment.bbox
-            cv2.rectangle(view, (x, y), (x + w, y + h), (40, 220, 255), 2)
+            is_stale = segment.confidence < 0
+            # Stale/tracking-lost masks get a dimmer, dashed-looking box
+            box_color = (40, 220, 255) if not is_stale else (80, 80, 180)
+            label_color = (40, 220, 255) if not is_stale else (120, 120, 200)
+            thickness = 2 if not is_stale else 1
+            confidence = abs(segment.confidence)
+            cv2.rectangle(view, (x, y), (x + w, y + h), box_color, thickness)
+            label = f"{segment.label} {confidence:.2f}"
+            if is_stale:
+                label = f"STALE {label}"
             cv2.putText(
                 view,
-                f"{segment.label} {segment.confidence:.2f}",
+                label,
                 (x, max(24, y - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.8,
-                (40, 220, 255),
+                label_color,
                 2,
                 cv2.LINE_AA,
             )
@@ -785,14 +897,29 @@ def _visualize(
             2,
             cv2.LINE_AA,
         )
+    if tracking_lost:
+        cv2.putText(
+            view,
+            "TRACKING LOST",
+            (30, 140),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            (0, 0, 255),
+            3,
+            cv2.LINE_AA,
+        )
     if keypoint_result is not None:
         if roi_crop is not None and args.keypoints_input in {"raw-crop", "masked-crop"}:
             view = _draw_roi_landmarks(view, keypoint_result, roi_crop)
         else:
             view = draw_landmarks(view, keypoint_result)
+    seg_count = len(segmentation.segments) if segmentation else 0
+    status_parts = [f"frame: {frame.frame_id}", f"pipeline fps: {fps:.1f}"]
+    if paused:
+        status_parts.append("PAUSED")
     lines = [
-        f"frame: {frame.frame_id}  pipeline fps: {fps:.1f}  paused: {paused}",
-        f"segments: {len(segmentation.segments) if segmentation else 0}  keyframe: {last_segment_result_frame}",
+        "  ".join(status_parts),
+        f"segments: {seg_count}  keyframe: {last_segment_result_frame}  tracking-lost: {tracking_lost_frames if tracking_lost else 0}",
         "space pause/resume  q/esc quit",
     ]
     if last_sam_error:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import cv2
@@ -7,6 +8,8 @@ import numpy as np
 from PIL import Image
 
 from glove_handtracking.segmentation.models import Segment, SegmentationResult
+
+log = logging.getLogger(__name__)
 
 
 class Sam3VideoSegmenter:
@@ -26,6 +29,17 @@ class Sam3VideoSegmenter:
       **not** use ``TemporalMaskTracker`` alongside this backend.
     * ``max_masks`` — pre-filter top-K masks by score **before** CPU
       transfer so we avoid expensive ``.cpu().numpy()`` on discarded masks.
+
+    **ROCm stability notes**
+
+    * All GPU → CPU transfers are preceded by an explicit
+      ``torch.cuda.synchronize()`` to avoid HSA race conditions.
+    * The processor is called with ``return_tensors="pt"`` only (no mixed
+      NumPy/Torch paths) to keep tensor ownership clear.
+    * ``torch.cuda.empty_cache()`` is called periodically (every
+      ``_gc_interval`` frames) to mitigate MIOpen kernel-cache bloat on
+      AMD GPUs.
+    * Output mask tensors are filtered **on GPU** before any CPU transfer.
     """
 
     name = "sam3-video"
@@ -41,6 +55,7 @@ class Sam3VideoSegmenter:
         mask_threshold: float = 0.5,
         min_area: int = 700,
         max_masks: int = 3,
+        gc_interval: int = 60,
     ) -> None:
         if not model_path:
             raise ValueError("model_path is required")
@@ -50,12 +65,14 @@ class Sam3VideoSegmenter:
         self.mask_threshold = mask_threshold
         self.min_area = min_area
         self.max_masks = max(max_masks, 1)
+        self.gc_interval = gc_interval
 
         import torch  # noqa: PLC0415
 
         self._torch = torch
         self._device = self._resolve_device(device)
         self._dtype = self._resolve_dtype(torch_dtype)
+        self._is_rocm = self._torch.version.hip is not None
 
         from transformers import Sam3VideoModel, Sam3VideoProcessor  # noqa: PLC0415
 
@@ -154,6 +171,12 @@ class Sam3VideoSegmenter:
             )
             # Session is updated **in-place** by the model; do NOT reassign.
 
+        # Synchronize GPU before touching output tensors on CPU.
+        # On ROCm this is critical to avoid HSA race conditions during the
+        # implicit sync triggered by .cpu() / .tolist() / .numpy() calls.
+        if self._is_rocm:
+            self._torch.cuda.synchronize(self._device)
+
         processed = self._processor.postprocess_outputs(
             self._session,
             outputs,
@@ -165,22 +188,30 @@ class Sam3VideoSegmenter:
         masks_raw = processed.get("masks", [])
         boxes_raw = processed.get("boxes", [])
 
-        # Normalise to Python lists.
-        if hasattr(object_ids_raw, "cpu"):
-            object_ids_list = object_ids_raw.cpu().tolist()
-        else:
-            object_ids_list = list(object_ids_raw) if object_ids_raw else []
+        # ---- Pre-filter top-K by score ON GPU (avoid CPU transfers for
+        #      discarded masks) ----
         if hasattr(scores_raw, "cpu"):
+            # Move scores to CPU early — they are small (K scalars).
             scores_list = scores_raw.cpu().tolist()
         else:
             scores_list = list(scores_raw) if scores_raw else []
 
+        if hasattr(object_ids_raw, "cpu"):
+            object_ids_list = object_ids_raw.cpu().tolist()
+        else:
+            object_ids_list = list(object_ids_raw) if object_ids_raw else []
+
         n = len(object_ids_list) if object_ids_list else 0
         if n == 0:
+            if self._is_rocm and self._frame_idx % self.gc_interval == 0:
+                self._torch.cuda.empty_cache()
             return SegmentationResult(segments=[])
 
-        # ---- Pre-filter top-K by score BEFORE CPU mask transfer ----
-        idx_by_score = sorted(range(n), key=lambda i: scores_list[i] if i < len(scores_list) else 0.0, reverse=True)
+        idx_by_score = sorted(
+            range(n),
+            key=lambda i: scores_list[i] if i < len(scores_list) else 0.0,
+            reverse=True,
+        )
         top_indices = set(idx_by_score[: self.max_masks])
 
         # ---- Convert boxes lazily (only for top-K) ----
@@ -215,6 +246,11 @@ class Sam3VideoSegmenter:
                 )
             )
         segments.sort(key=lambda s: (s.confidence, s.area), reverse=True)
+
+        # Periodic GPU cache cleanup to mitigate MIOpen kernel-cache bloat.
+        if self._is_rocm and self._frame_idx % self.gc_interval == 0:
+            self._torch.cuda.empty_cache()
+
         return SegmentationResult(segments=segments)
 
     # ------------------------------------------------------------------

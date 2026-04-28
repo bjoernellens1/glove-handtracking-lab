@@ -27,6 +27,11 @@ class SegmentationJob:
     output_shape: tuple[int, int]
     scale_x: float = 1.0
     scale_y: float = 1.0
+    # Optional ROI: when set, the image_bgr is a crop of the full frame.
+    # After segmentation, results are mapped back to full-frame coordinates
+    # using roi_offset_x / roi_offset_y.
+    roi_offset_x: int = 0
+    roi_offset_y: int = 0
 
 
 @dataclass
@@ -46,4 +51,3 @@ class FrameResult:
     keypoint_result: Any | None = None
     status: dict[str, Any] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
-
