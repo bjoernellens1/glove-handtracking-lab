@@ -6,6 +6,7 @@ import argparse
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -108,6 +109,36 @@ _HAND_CONNECTIONS = [
 ]
 
 
+class FrameBuffer:
+    """Ring buffer of processed frames for backward stepping."""
+
+    def __init__(self, maxlen: int = 200) -> None:
+        self._frames: deque[PipelineFrame] = deque(maxlen=maxlen)
+
+    def push(self, frame: PipelineFrame) -> None:
+        self._frames.append(frame)
+
+    def get(self, frame_id: int) -> PipelineFrame | None:
+        for f in self._frames:
+            if f.frame_id == frame_id:
+                return f
+        return None
+
+    def last(self) -> PipelineFrame | None:
+        return self._frames[-1] if self._frames else None
+
+    def has(self, frame_id: int) -> bool:
+        return any(f.frame_id == frame_id for f in self._frames)
+
+    def nearest_before(self, frame_id: int) -> PipelineFrame | None:
+        best: PipelineFrame | None = None
+        for f in self._frames:
+            if f.frame_id <= frame_id:
+                if best is None or f.frame_id > best.frame_id:
+                    best = f
+        return best
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Streaming glove hand-tracking pipeline.")
     parser.add_argument("--source", required=True, help="Camera index or video path.")
@@ -169,6 +200,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sam3-model", default=None, help="Local SAM/SAM-lite/EfficientSAM3 model path.")
     parser.add_argument("--cache-text-embeds", action="store_true", help="Try prompt embedding cache.")
     parser.add_argument("--sam-fallback-to-cpu", action="store_true", help="Allow CPU fallback for SAM backends.")
+    parser.add_argument("--force-segmentation", action="store_true", help="Run segmentation on every stepped frame regardless of keyframe logic.")
     parser.add_argument("--segment-min-area", type=int, default=700)
     parser.add_argument("--segment-top-k", type=int, default=3)
     parser.add_argument("--segment-refresh", type=int, default=None, help="Keyframe interval.")
@@ -308,10 +340,17 @@ def main() -> None:
     capture.start()
     segment_worker.start()
 
+    # Frame stepping state
+    step_request = 0  # -1 = back, 0 = none, +1 = forward
+    frame_buffer = FrameBuffer(maxlen=200)
+
+    # Direct reference to segmenter for sync stepping
+    segmenter = None  # populated on first sync call via create_segmenter
+
     try:
         while not stop_requested:
             if web_control is not None:
-                config, pipeline_config, preprocessor, paused, stop_requested = _handle_web_commands(
+                config, pipeline_config, preprocessor, paused, stop_requested, web_step = _handle_web_commands(
                     web_control,
                     config,
                     pipeline_config,
@@ -323,13 +362,68 @@ def main() -> None:
                     paused,
                     stop_requested,
                 )
+                if web_step != 0:
+                    step_request = web_step
 
-            frame_packet = None if paused else capture.read(timeout=0.05)
-            if frame_packet is None:
+            # ── Frame acquisition ──────────────────────────────────────────
+            # Three modes: play, paused-idle, paused+step
+            frame_packet = None
+            _stepped = False
+            if paused and step_request != 0:
+                target_id = last_pipeline_frame.frame_id + step_request if last_pipeline_frame else 0
+                # Try buffer first
+                buffered = frame_buffer.get(target_id)
+                if buffered is not None:
+                    pipeline_frame = buffered
+                    last_pipeline_frame = pipeline_frame
+                    step_request = 0
+                    _stepped = True
+                    # Run sync segmentation for this stepped frame
+                    segmentation = _step_segment_sync(
+                        segmenter, pipeline_frame, args, pipeline_config, prompts, segment_worker.torch_device,
+                        segment_worker.torch_dtype, segment_worker.sam_model, segment_worker.provider_names,
+                        segment_worker.cache_text_embeds, segment_worker.fallback_to_cpu, segment_worker.top_k,
+                    )
+                    if segmentation is not None:
+                        active_segmentation = tracker.refresh(pipeline_frame.processed_bgr, segmentation)
+                else:
+                    log.warning("frame %s not in buffer (buffer size %s)", target_id, len(frame_buffer._frames))
+                    step_request = 0
+                    continue
+            elif paused:
+                frame_packet = None
+            else:
+                frame_packet = capture.read(timeout=0.05)
+
+            if frame_packet is None and not _stepped:
                 if capture.eof:
                     break
                 _publish_idle(web_publisher, last_visual, paused)
-                paused = _handle_opencv_keys(args, paused)
+                paused, key_step = _handle_opencv_keys(args, paused)
+                if key_step != 0:
+                    step_request = key_step
+                continue
+
+            with profiler.stage("preprocess"):
+                if not _stepped:
+                    current_config = trackbar_ui.read_config() if trackbar_ui else pipeline_config
+                    if trackbar_ui and current_config is not pipeline_config:
+                        pipeline_config = current_config
+                        preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
+                        web_control.push_config(current_config) if web_control else None
+                    if trackbar_ui:
+                        trackbar_ui.render_labels(current_config)
+                    pipeline_frame = _preprocess_frame(frame_packet, preprocessor, pipeline_config, args)
+                    frame_buffer.push(pipeline_frame)
+                last_pipeline_frame = pipeline_frame
+
+            if frame_packet is None and not _stepped:
+                if capture.eof:
+                    break
+                _publish_idle(web_publisher, last_visual, paused)
+                paused, key_step = _handle_opencv_keys(args, paused)
+                if key_step != 0:
+                    step_request = key_step
                 continue
 
             with profiler.stage("preprocess"):
@@ -344,29 +438,30 @@ def main() -> None:
                 pipeline_frame = _preprocess_frame(frame_packet, preprocessor, pipeline_config, args)
             last_pipeline_frame = pipeline_frame
 
-            seg_result = segment_worker.result_nowait()
-            if seg_result is not None:
-                profiler.add("segment_infer", seg_result.infer_ms)
-                if seg_result.segmentation is not None and seg_result.segmentation.segments:
-                    active_segmentation = tracker.refresh(
-                        pipeline_frame.processed_bgr,
-                        _limit_segments(seg_result.segmentation, args.segment_top_k),
-                    )
-                    last_segment_result_frame = seg_result.frame_id
-                elif seg_result.error:
-                    last_sam_error = seg_result.error
+            if not _stepped:
+                seg_result = segment_worker.result_nowait()
+                if seg_result is not None:
+                    profiler.add("segment_infer", seg_result.infer_ms)
+                    if seg_result.segmentation is not None and seg_result.segmentation.segments:
+                        active_segmentation = tracker.refresh(
+                            pipeline_frame.processed_bgr,
+                            _limit_segments(seg_result.segmentation, args.segment_top_k),
+                        )
+                        last_segment_result_frame = seg_result.frame_id
+                    elif seg_result.error:
+                        last_sam_error = seg_result.error
 
-            with profiler.stage("segment_submit_track"):
-                if _should_submit_segmentation(args, pipeline_frame.frame_id, segment_worker, active_segmentation):
-                    segment_worker.submit(_build_segmentation_job(pipeline_frame, args))
-                if args.segmenter == "none":
-                    active_segmentation = None
-                elif args.segment_mode == "every-frame":
-                    pass
-                elif active_segmentation is not None and not segment_worker.busy:
-                    tracked = tracker.track(pipeline_frame.processed_bgr)
-                    if tracked is not None:
-                        active_segmentation = _limit_segments(tracked, args.segment_top_k)
+                with profiler.stage("segment_submit_track"):
+                    if _should_submit_segmentation(args, pipeline_frame.frame_id, segment_worker, active_segmentation):
+                        segment_worker.submit(_build_segmentation_job(pipeline_frame, args))
+                    if args.segmenter == "none":
+                        active_segmentation = None
+                    elif args.segment_mode == "every-frame":
+                        pass
+                    elif active_segmentation is not None and not segment_worker.busy:
+                        tracked = tracker.track(pipeline_frame.processed_bgr)
+                        if tracked is not None:
+                            active_segmentation = _limit_segments(tracked, args.segment_top_k)
 
             with profiler.stage("roi_keypoints"):
                 selected = _select_segment(active_segmentation, args)
@@ -428,6 +523,14 @@ def main() -> None:
                             capture.pause()
                         else:
                             capture.resume()
+                    elif key == 81:  # left arrow
+                        paused = True
+                        capture.pause()
+                        step_request = -1
+                    elif key == 83:  # right arrow
+                        paused = True
+                        capture.pause()
+                        step_request = 1
 
             if args.timing_every > 0 and pipeline_frame.frame_id % args.timing_every == 0:
                 decode_stats = capture.stats()
@@ -761,6 +864,97 @@ def _combined_mask(segmentation: SegmentationResult, shape: tuple[int, int]) -> 
     return mask
 
 
+def _step_segment_sync(
+    segmenter: Any,
+    frame: PipelineFrame,
+    args: argparse.Namespace,
+    config: dict[str, Any],
+    prompts: list[str],
+    torch_device: str,
+    torch_dtype: str,
+    sam_model: str | None,
+    provider_names: list[str],
+    cache_text_embeds: bool,
+    fallback_to_cpu: bool,
+    top_k: int,
+) -> SegmentationResult | None:
+    """Run segmentation synchronously for a stepped (paused) frame."""
+    if args.segmenter == "none":
+        return None
+    if args.segmenter == "hsv-glove":
+        from glove_handtracking.segmentation.hsv_segmenter import HsvGloveSegmenter
+
+        seg = HsvGloveSegmenter(config=config, min_area=args.segment_min_area)
+        return seg.segment(frame.processed_bgr)
+    # SAM-family: lazy-create or reuse
+    if segmenter is None:
+        from glove_handtracking.segmentation import create_segmenter
+
+        lazy_seg = create_segmenter(
+            name=args.segmenter,
+            config=config,
+            min_area=args.segment_min_area,
+            prompts=prompts,
+            sam_model=sam_model,
+            provider_names=provider_names,
+            torch_device=torch_device,
+            torch_dtype=torch_dtype,
+            cache_text_embeds=cache_text_embeds,
+            fallback_to_cpu=fallback_to_cpu,
+            top_k=top_k,
+        )
+    else:
+        lazy_seg = segmenter
+
+    if lazy_seg is None:
+        return None
+
+    seg_image = frame.process_bgr if args.segment_source == "process" else frame.processed_bgr
+    source_h, source_w = seg_image.shape[:2]
+    seg_w = args.segment_width or source_w
+    seg_h = args.segment_height or int(source_h * (seg_w / source_w))
+    if seg_w != source_w or seg_h != source_h:
+        seg_image = cv2.resize(seg_image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
+    scale_x = source_w / seg_image.shape[1]
+    scale_y = source_h / seg_image.shape[0]
+
+    # Dispatch based on stateful vs stateless
+    if getattr(lazy_seg, "is_stateful_video", False):
+        # For stepped frames, always re-initialise (backward-safe).
+        # When stepping forward from paused play, this costs one
+        # init call but ensures correct state.
+        segmentation = lazy_seg.initialize(seg_image)
+    else:
+        segmentation = lazy_seg.segment(seg_image)
+
+    segmentation = _limit_segments(segmentation, top_k)
+    segmentation = _scale_segmentation_simple(segmentation, (source_h, source_w), scale_x, scale_y)
+    return segmentation
+
+
+def _scale_segmentation_simple(
+    segmentation: SegmentationResult | None, output_shape: tuple[int, int],
+    scale_x: float, scale_y: float,
+) -> SegmentationResult | None:
+    """Scale segments back to source resolution (inline, no job packet)."""
+    if segmentation is None or (abs(scale_x - 1.0) < 1e-9 and abs(scale_y - 1.0) < 1e-9):
+        return segmentation
+    height, width = output_shape
+    scaled = []
+    for segment in segmentation.segments:
+        mask = cv2.resize(segment.mask, (width, height), interpolation=cv2.INTER_NEAREST)
+        x, y, w, h = segment.bbox
+        scaled.append(Segment(
+            mask=mask,
+            bbox=(int(round(x * scale_x)), int(round(y * scale_y)),
+                  max(1, int(round(w * scale_x))), max(1, int(round(h * scale_y)))),
+            area=int(mask.sum() // 255),
+            confidence=segment.confidence,
+            label=segment.label,
+        ))
+    return SegmentationResult(segments=scaled)
+
+
 def _handle_web_commands(
     web_control,
     config: dict[str, Any],
@@ -778,6 +972,7 @@ def _handle_web_commands(
         config = deep_merge(config, patch)
         pipeline_config = _with_process_size(config, args.process_width, args.process_height)
         preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
+    step_req = 0
     for command in web_control.consume_commands():
         action = command.get("action")
         if action == "pause":
@@ -788,6 +983,12 @@ def _handle_web_commands(
             paused = not paused
         elif action == "stop":
             stop_requested = True
+        elif action == "step_forward":
+            paused = True
+            step_req = 1
+        elif action == "step_backward":
+            paused = True
+            step_req = -1
         elif action == "save_profile" and recorder.session_dir is not None:
             save_yaml(recorder.session_dir / "profile_stream.yaml", pipeline_config)
         elif action == "save_failure" and recorder.enabled and last_pipeline_frame is not None:
@@ -801,7 +1002,7 @@ def _handle_web_commands(
                 {},
                 note="web command",
             )
-    return config, pipeline_config, preprocessor, paused, stop_requested
+    return config, pipeline_config, preprocessor, paused, stop_requested, step_req
 
 
 def _publish_idle(web_publisher: AsyncWebPublisher | None, last_visual: np.ndarray | None, paused: bool) -> None:
@@ -810,13 +1011,18 @@ def _publish_idle(web_publisher: AsyncWebPublisher | None, last_visual: np.ndarr
     time.sleep(0.005)
 
 
-def _handle_opencv_keys(args: argparse.Namespace, paused: bool) -> bool:
+def _handle_opencv_keys(args: argparse.Namespace, paused: bool) -> tuple[bool, int]:
+    """Returns (paused, step_request)."""
     if args.display_mode not in {"opencv", "both"}:
-        return paused
+        return paused, 0
     key = cv2.waitKey(1) & 0xFF
     if key == ord(" "):
-        return not paused
-    return paused
+        return not paused, 0
+    if key == 81:  # left arrow
+        return True, -1
+    if key == 83:  # right arrow
+        return True, 1
+    return paused, 0
 
 
 # ---------------------------------------------------------------------------
