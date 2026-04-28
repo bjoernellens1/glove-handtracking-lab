@@ -26,4 +26,9 @@ class RoiCrop:
     mask: np.ndarray
     bbox: tuple[int, int, int, int]
     source_segment: Segment
-
+    scale: float = 1.0
+    pad_x: int = 0
+    pad_y: int = 0
+    output_size: int = 0
+    output_width: int = 0
+    output_height: int = 0

@@ -17,6 +17,7 @@ dependencies = [
   "huggingface-hub>=0.30",
   "safetensors>=0.4",
   "transformers>=5.0.0",
+  "rich>=13.7",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +27,7 @@ dev = [
 
 [project.scripts]
 glove-handtracking = "glove_handtracking.app:main"
+glove-handtracking-stream = "glove_handtracking.stream_app:main"
 glove-handtracking-sweep = "glove_handtracking.sweep:main"
 glove-handtracking-backend-info = "glove_handtracking.backend_info:main"
 

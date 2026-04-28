@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from glove_handtracking.runtime_env import configure_runtime_environment
@@ -87,7 +88,13 @@ def parse_args() -> argparse.Namespace:
         "--onnx-provider",
         action="append",
         default=[],
-        help="Future ONNX Runtime execution provider preference, e.g. openvino, dml, migraphx.",
+        help="Future ONNX Runtime execution provider preference. For SAM backends use --torch-device.",
+    )
+    parser.add_argument(
+        "--torch-device",
+        choices=["auto", "cpu", "cuda", "rocm"],
+        default="auto",
+        help="PyTorch device for SAM-family segmenters.",
     )
     parser.add_argument(
         "--segmenter",
@@ -110,12 +117,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Cache prompt text embeddings for Transformers segmenters. Experimental on ROCm.",
     )
+    parser.add_argument(
+        "--sam-fallback-to-cpu",
+        action="store_true",
+        help="Allow SAM-family segmenters to fall back to CPU after a ROCm runtime failure.",
+    )
     parser.add_argument("--segment-min-area", type=int, default=700, help="Minimum segment area.")
+    parser.add_argument("--segment-top-k", type=int, default=3, help="Keep at most K segments.")
     parser.add_argument(
         "--segment-refresh",
         type=int,
-        default=10,
-        help="Run the segmenter every N frames and track masks between refreshes.",
+        default=None,
+        help="Run the segmenter every N frames. Defaults depend on the segmenter backend.",
     )
     parser.add_argument(
         "--no-segment-tracking",
@@ -172,6 +185,12 @@ def parse_args() -> argparse.Namespace:
         default="both",
         help="Where to display the live output.",
     )
+    parser.add_argument(
+        "--timing-every",
+        type=int,
+        default=30,
+        help="Print stage timings every N frames. Use 0 to disable.",
+    )
     return parser.parse_args()
 
 
@@ -184,6 +203,15 @@ def main() -> None:
         )
     if args.display_mode == "web" and args.web_port <= 0:
         raise ValueError("--display-mode web requires --web-port > 0.")
+    args.segment_refresh = _resolve_segment_refresh(args.segmenter, args.segment_refresh)
+    if args.onnx_provider and args.segmenter in ("sam3", "sam3-lite-text-l", "efficientsam3"):
+        print("NOTE: --onnx-provider does not run SAM backends through ONNX Runtime; use --torch-device.")
+    if len([prompt for prompt in args.segment_prompts.split(",") if prompt.strip()]) > 1 and args.segmenter in (
+        "sam3",
+        "sam3-lite-text-l",
+        "efficientsam3",
+    ):
+        print("WARNING: multiple prompts currently run as multiple prompt passes. Use one prompt for speed.")
     config = load_config(args.config)
     if args.process_width is not None:
         config["preprocessing"]["resize"]["width"] = args.process_width
@@ -207,7 +235,9 @@ def main() -> None:
         prompts=segment_prompts,
         sam_model=args.sam3_model,
         provider_names=args.onnx_provider,
+        torch_device=args.torch_device,
         cache_text_embeds=args.cache_text_embeds,
+        fallback_to_cpu=args.sam_fallback_to_cpu,
     )
     segment_tracker = TemporalMaskTracker() if not args.no_segment_tracking else None
     web_server = None
@@ -228,11 +258,14 @@ def main() -> None:
     frame = None
     raw_result = None
     segmented_result = None
+    preprocessing_pipeline = PreprocessingPipeline(config, backend=args.preprocess_backend)
 
     try:
         while True:
+            timings = FrameTimings()
             if not paused:
-                frame = source.read()
+                with timings.measure("decode_ms"):
+                    frame = source.read()
                 if frame is None:
                     break
             elif frame is None:
@@ -249,119 +282,135 @@ def main() -> None:
                     ui.set_config(deep_merge(ui.read_config(), patch))
 
             current_config = ui.read_config()
-            ui.render_labels(current_config)
-            processed = PreprocessingPipeline(current_config, backend=args.preprocess_backend).apply(
-                frame.image
-            )
+            with timings.measure("ui_ms"):
+                ui.render_labels(current_config)
+            with timings.measure("preprocess_ms"):
+                preprocessing_pipeline.profile = current_config
+                processed = preprocessing_pipeline.apply(frame.image)
             timestamp_ms = int(frame.timestamp_ms)
-            segmentation, tracker_refresh = _segment_or_track(
-                args.segmenter,
-                segmenter,
-                segment_tracker,
-                processed.mask,
-                processed.image,
-                frame.frame_id,
-                args,
-            )
+            with timings.measure("segment_track_ms"):
+                segmentation, tracker_refresh = _segment_or_track(
+                    args.segmenter,
+                    segmenter,
+                    segment_tracker,
+                    processed.mask,
+                    processed.image,
+                    frame.frame_id,
+                    args,
+                    timings,
+                )
             roi_crop = None
             keypoint_frame = processed.image
             keypoint_source_image = processed.image
             if segmentation and segmentation.segments:
-                segmentation = SegmentationResult(
-                    segments=_select_segments(
-                        segmentation.segments,
-                        processed.image.shape,
-                        args.segment_select,
-                        segment_roi,
-                        segment_point,
+                with timings.measure("roi_ms"):
+                    selection_mode = args.segment_select
+                    if args.segmenter == "hsv-glove" and selection_mode == "largest":
+                        selection_mode = "lower-half"
+                    segmentation = SegmentationResult(
+                        segments=_select_segments(
+                            segmentation.segments,
+                            processed.image.shape,
+                            selection_mode,
+                            segment_roi,
+                            segment_point,
+                        )
                     )
-                )
-                if segment_tracker and tracker_refresh is not None:
-                    segment_tracker.refresh(tracker_refresh[0], tracker_refresh[1])
-                keypoint_segments = segmentation.segments[:1]
-                keypoint_source_image = colorize_segments(
-                    processed.image,
-                    keypoint_segments,
-                    current_config,
-                )
-                roi_crop = extract_roi(
-                    keypoint_source_image,
-                    keypoint_segments[0],
-                    expand=args.roi_expand,
-                    output_size=args.roi_size,
-                    background=args.roi_background,
-                )
-                if args.keypoints_input == "raw-crop":
-                    keypoint_frame = roi_crop.image
-                elif args.keypoints_input == "masked-crop":
-                    keypoint_frame = roi_crop.masked_image
-                elif args.keypoints_input == "full-frame":
-                    keypoint_frame = frame.image
-                else:
-                    keypoint_frame = keypoint_source_image
+                    if segment_tracker and tracker_refresh is not None:
+                        segment_tracker.refresh(tracker_refresh[0], tracker_refresh[1])
+                    keypoint_segments = segmentation.segments[:1]
+                    keypoint_source_image = colorize_segments(
+                        processed.image,
+                        keypoint_segments,
+                        current_config,
+                    )
+                    roi_crop = extract_roi(
+                        keypoint_source_image,
+                        keypoint_segments[0],
+                        expand=args.roi_expand,
+                        output_size=args.roi_size,
+                        background=args.roi_background,
+                    )
+                    if args.keypoints_input == "raw-crop":
+                        keypoint_frame = roi_crop.image
+                    elif args.keypoints_input == "masked-crop":
+                        keypoint_frame = roi_crop.masked_image
+                    elif args.keypoints_input == "full-frame":
+                        keypoint_frame = frame.image
+                    else:
+                        keypoint_frame = keypoint_source_image
             elif args.keypoints_input == "full-frame":
                 keypoint_frame = frame.image
 
             if not paused:
-                raw_result = raw_tracker.track(frame.image, timestamp_ms=timestamp_ms) if raw_tracker else None
-                segmented_result = (
-                    processed_tracker.track(keypoint_frame, timestamp_ms=timestamp_ms)
-                    if processed_tracker
-                    else None
-                )
+                with timings.measure("mediapipe_ms"):
+                    raw_result = (
+                        raw_tracker.track(frame.image, timestamp_ms=timestamp_ms) if raw_tracker else None
+                    )
+                    segmented_result = (
+                        processed_tracker.track(keypoint_frame, timestamp_ms=timestamp_ms)
+                        if processed_tracker
+                        else None
+                    )
             raw_metrics = summarize_result(raw_result) if raw_result else {"num_hands_detected": 0}
             keypoint_metrics = (
                 summarize_result(segmented_result) if segmented_result else {"num_hands_detected": 0}
             )
 
-            raw_vis = draw_landmarks(frame.image, raw_result) if raw_result else frame.image.copy()
-            processed_vis = _build_processed_view(
-                keypoint_source_image,
-                segmented_result,
-                roi_crop,
-                args.keypoints_input,
-            )
-            if segmentation and args.keypoints_input == "processed-frame":
-                processed_vis = _draw_segments(processed_vis, segmentation.segments)
-            mask_config = current_config["preprocessing"]["mask"]
-            alpha = mask_config.get("overlay_alpha_percent", 35)
-            overlay_enabled = bool(mask_config.get("overlay_enabled", True))
-            processed_vis = overlay_mask(processed_vis, processed.mask, alpha, overlay_enabled)
-            fps_value = fps.tick()
-            composite = side_by_side(raw_vis, processed_vis)
-            composite = fit_width(composite, args.display_width)
-            composite = put_status(
-                composite,
-                [
-                    f"raw hands: {raw_metrics['num_hands_detected']}   "
-                    f"roi/keypoint hands: {keypoint_metrics['num_hands_detected']}   "
-                    f"segments: {len(segmentation.segments) if segmentation else 0}   "
-                    f"fps: {fps_value:.1f}   frame: {frame.frame_id}",
-                    "space pause/resume   q/esc quit   s save profile   f record failure",
-                ],
-            )
-            if gui_display_enabled:
-                cv2.imshow(display_window, composite)
-            if web_control:
-                web_control.publish(
-                    composite,
-                    status={
-                        "paused": paused,
-                        "frame_id": frame.frame_id,
-                        "timestamp_ms": frame.timestamp_ms,
-                        "fps": fps_value,
-                        "raw_hands": raw_metrics["num_hands_detected"],
-                        "keypoint_hands": keypoint_metrics["num_hands_detected"],
-                        "segments": len(segmentation.segments) if segmentation else 0,
-                        "source": str(args.source),
-                        "segmenter": args.segmenter,
-                        "keypoints_input": args.keypoints_input,
-                        "segment_select": args.segment_select,
-                        "segment_roi": segment_roi,
-                        "segment_point": segment_point,
-                    },
-                    config=current_config,
+            with timings.measure("visualize_ms"):
+                raw_vis = draw_landmarks(frame.image, raw_result) if raw_result else frame.image.copy()
+                processed_vis = _build_processed_view(
+                    keypoint_source_image,
+                    segmented_result,
+                    roi_crop,
+                    args.keypoints_input,
                 )
+                if segmentation and args.keypoints_input == "processed-frame":
+                    processed_vis = _draw_segments(processed_vis, segmentation.segments)
+                mask_config = current_config["preprocessing"]["mask"]
+                alpha = mask_config.get("overlay_alpha_percent", 35)
+                overlay_enabled = bool(mask_config.get("overlay_enabled", True))
+                processed_vis = overlay_mask(processed_vis, processed.mask, alpha, overlay_enabled)
+                fps_value = fps.tick()
+                composite = side_by_side(raw_vis, processed_vis)
+                composite = fit_width(composite, args.display_width)
+                composite = put_status(
+                    composite,
+                    [
+                        f"raw hands: {raw_metrics['num_hands_detected']}   "
+                        f"roi/keypoint hands: {keypoint_metrics['num_hands_detected']}   "
+                        f"segments: {len(segmentation.segments) if segmentation else 0}   "
+                        f"fps: {fps_value:.1f}   frame: {frame.frame_id}",
+                        "space pause/resume   q/esc quit   s save profile   f record failure",
+                    ],
+                )
+            with timings.measure("display_ms"):
+                if gui_display_enabled:
+                    cv2.imshow(display_window, composite)
+                if web_control:
+                    web_control.publish(
+                        composite,
+                        status={
+                            "paused": paused,
+                            "frame_id": frame.frame_id,
+                            "timestamp_ms": frame.timestamp_ms,
+                            "fps": fps_value,
+                            "raw_hands": raw_metrics["num_hands_detected"],
+                            "keypoint_hands": keypoint_metrics["num_hands_detected"],
+                            "segments": len(segmentation.segments) if segmentation else 0,
+                            "source": str(args.source),
+                            "segmenter": args.segmenter,
+                            "keypoints_input": args.keypoints_input,
+                            "segment_select": args.segment_select,
+                            "segment_roi": segment_roi,
+                            "segment_point": segment_point,
+                            "segment_refresh": args.segment_refresh,
+                            "segment_top_k": args.segment_top_k,
+                        },
+                        config=current_config,
+                    )
+            if args.timing_every > 0 and frame.frame_id % args.timing_every == 0:
+                print(_format_timings(frame.frame_id, timings.values))
 
             should_stop = False
             if web_control:
@@ -475,7 +524,7 @@ def _draw_segments(image, segments):
     return output
 
 
-def _segment_or_track(segmenter_name, segmenter, tracker, early_mask, image, frame_id: int, args):
+def _segment_or_track(segmenter_name, segmenter, tracker, early_mask, image, frame_id: int, args, timings):
     if segmenter_name == "none":
         return None, None
     segment_image, segment_mask, scale_x, scale_y = _resize_for_segmentation(
@@ -487,15 +536,28 @@ def _segment_or_track(segmenter_name, segmenter, tracker, early_mask, image, fra
     refresh_every = max(1, int(args.segment_refresh))
     should_refresh = frame_id % refresh_every == 0 or tracker is None
     if should_refresh:
-        segmentation = _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args)
+        with timings.measure("segment_ms"):
+            _sync_torch_cuda()
+            segmentation = _limit_segmentation(
+                _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args),
+                args.segment_top_k,
+            )
+            _sync_torch_cuda()
         return _scale_segmentation(segmentation, image.shape[:2], scale_x, scale_y), (
             segment_image,
             segmentation,
         )
-    tracked = tracker.track(segment_image)
+    with timings.measure("track_ms"):
+        tracked = tracker.track(segment_image)
     if tracked and tracked.segments:
-        return _scale_segmentation(tracked, image.shape[:2], scale_x, scale_y), None
-    segmentation = _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args)
+        return _scale_segmentation(_limit_segmentation(tracked, args.segment_top_k), image.shape[:2], scale_x, scale_y), None
+    with timings.measure("segment_ms"):
+        _sync_torch_cuda()
+        segmentation = _limit_segmentation(
+            _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args),
+            args.segment_top_k,
+        )
+        _sync_torch_cuda()
     return _scale_segmentation(segmentation, image.shape[:2], scale_x, scale_y), (
         segment_image,
         segmentation,
@@ -625,6 +687,65 @@ def _intersection_area(a, b):
     x2 = min(ax + aw, bx + bw)
     y2 = min(ay + ah, by + bh)
     return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+class FrameTimings:
+    def __init__(self) -> None:
+        self.values: dict[str, float] = {}
+
+    @contextmanager
+    def measure(self, name: str):
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.values[name] = self.values.get(name, 0.0) + (time.perf_counter() - start) * 1000
+
+
+def _format_timings(frame_id: int, timings: dict[str, float]) -> str:
+    order = [
+        "decode_ms",
+        "ui_ms",
+        "preprocess_ms",
+        "segment_track_ms",
+        "segment_ms",
+        "track_ms",
+        "roi_ms",
+        "mediapipe_ms",
+        "visualize_ms",
+        "display_ms",
+    ]
+    parts = [f"{key}={timings[key]:.1f}" for key in order if key in timings]
+    return f"timings frame={frame_id} " + " ".join(parts)
+
+
+def _resolve_segment_refresh(segmenter_name: str, requested: int | None) -> int:
+    if requested is not None:
+        return max(1, int(requested))
+    defaults = {
+        "none": 1,
+        "hsv-glove": 1,
+        "sam3": 90,
+        "sam3-lite-text-l": 60,
+        "efficientsam3": 60,
+    }
+    return defaults.get(segmenter_name, 1)
+
+
+def _limit_segmentation(segmentation, top_k: int):
+    if segmentation is None or top_k <= 0:
+        return segmentation
+    return SegmentationResult(segments=segmentation.segments[:top_k])
+
+
+def _sync_torch_cuda() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except Exception:
+        return
 
 
 if __name__ == "__main__":

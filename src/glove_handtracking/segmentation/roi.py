@@ -18,16 +18,23 @@ def extract_roi(
     crop = frame[y : y + h, x : x + w]
     mask_crop = segment.mask[y : y + h, x : x + w]
     masked_crop = _apply_background(crop, mask_crop, background)
+    scale = 1.0
     if output_size > 0:
-        crop = letterbox_square(crop, output_size, fill=0)
-        masked_crop = letterbox_square(masked_crop, output_size, fill=0)
-        mask_crop = letterbox_square(mask_crop, output_size, fill=0)
+        crop, scale = _resize_keep_aspect(crop, output_size)
+        masked_crop, _ = _resize_keep_aspect(masked_crop, output_size)
+        mask_crop, _ = _resize_keep_aspect(mask_crop, output_size)
     return RoiCrop(
         image=crop,
         masked_image=masked_crop,
         mask=mask_crop,
         bbox=(x, y, w, h),
         source_segment=segment,
+        scale=scale,
+        pad_x=0,
+        pad_y=0,
+        output_size=output_size,
+        output_width=crop.shape[1],
+        output_height=crop.shape[0],
     )
 
 
@@ -57,7 +64,7 @@ def _apply_background(crop: np.ndarray, mask: np.ndarray, background: str) -> np
     return np.where(mask[:, :, None] > 0, crop, output).astype(np.uint8)
 
 
-def letterbox_square(image: np.ndarray, size: int, fill: int = 0) -> np.ndarray:
+def letterbox_square(image: np.ndarray, size: int, fill: int = 0) -> tuple[np.ndarray, float, int, int]:
     height, width = image.shape[:2]
     scale = size / max(height, width)
     resized_width = max(1, int(width * scale))
@@ -71,16 +78,32 @@ def letterbox_square(image: np.ndarray, size: int, fill: int = 0) -> np.ndarray:
     x = (size - resized_width) // 2
     y = (size - resized_height) // 2
     canvas[y : y + resized_height, x : x + resized_width] = resized
-    return canvas
+    return canvas, scale, x, y
 
 
-def _resize_keep_aspect(image: np.ndarray, max_side: int) -> np.ndarray:
+def map_normalized_landmarks_to_frame(landmarks, roi_crop: RoiCrop) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    roi_x, roi_y, _roi_w, _roi_h = roi_crop.bbox
+    width = roi_crop.output_width or roi_crop.image.shape[1]
+    height = roi_crop.output_height or roi_crop.image.shape[0]
+    scale = roi_crop.scale or 1.0
+    for landmark in landmarks:
+        crop_x = landmark.x * width
+        crop_y = landmark.y * height
+        frame_x = roi_x + (crop_x - roi_crop.pad_x) / scale
+        frame_y = roi_y + (crop_y - roi_crop.pad_y) / scale
+        points.append((frame_x, frame_y))
+    return points
+
+
+def _resize_keep_aspect(image: np.ndarray, max_side: int) -> tuple[np.ndarray, float]:
     height, width = image.shape[:2]
     scale = max_side / max(height, width)
     if abs(scale - 1.0) < 1e-9:
-        return image
-    return cv2.resize(
+        return image, 1.0
+    resized = cv2.resize(
         image,
         (max(1, int(width * scale)), max(1, int(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
+    return resized, scale

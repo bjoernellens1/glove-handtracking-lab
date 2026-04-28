@@ -17,7 +17,9 @@ def create_segmenter(
     prompts: list[str],
     sam_model: str | None,
     provider_names: list[str],
+    torch_device: str = "auto",
     cache_text_embeds: bool = False,
+    fallback_to_cpu: bool = False,
 ):
     if name == "none":
         return None
@@ -31,7 +33,7 @@ def create_segmenter(
         return TransformersPromptSegmenter(
             model_path=sam_model or repo_default_model_dir(repo_id),
             prompts=prompts,
-            device="rocm" if "rocm" in provider_names or "migraphx" in provider_names else "auto",
+            device=_resolve_torch_device(torch_device, provider_names),
             min_area=min_area,
             cache_text_embeds=cache_text_embeds,
         )
@@ -40,7 +42,16 @@ def create_segmenter(
         return EfficientSam3Segmenter(
             model_path=sam_model or repo_default_model_dir(repo_id),
             prompts=prompts,
-            device="rocm" if "rocm" in provider_names or "migraphx" in provider_names else "auto",
+            device=_resolve_torch_device(torch_device, provider_names),
             min_area=min_area,
+            fallback_to_cpu=fallback_to_cpu,
         )
     raise ValueError(f"Unknown segmenter: {name}")
+
+
+def _resolve_torch_device(torch_device: str, provider_names: list[str]) -> str:
+    if torch_device != "auto":
+        return torch_device
+    if "rocm" in provider_names or "migraphx" in provider_names:
+        return "rocm"
+    return "auto"

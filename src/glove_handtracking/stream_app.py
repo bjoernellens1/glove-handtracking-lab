@@ -1,0 +1,669 @@
+from __future__ import annotations
+
+# ruff: noqa: E402
+
+import argparse
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from glove_handtracking.runtime_env import configure_runtime_environment
+
+configure_runtime_environment()
+
+import cv2
+import numpy as np
+
+from glove_handtracking.capture import ensure_session_dirs
+from glove_handtracking.config import deep_merge, load_config, save_yaml
+from glove_handtracking.mediapipe_tracker import HandTracker
+from glove_handtracking.metrics import FpsMeter, summarize_result
+from glove_handtracking.pipeline.packets import PipelineFrame, SegmentationJob
+from glove_handtracking.pipeline.segmentation_worker import AsyncSegmentationWorker
+from glove_handtracking.preprocessing import PreprocessingPipeline
+from glove_handtracking.recording import SessionRecorder
+from glove_handtracking.runtime.device import (
+    configure_repo_rocm_cache,
+    dtype_label,
+    normalize_torch_device,
+    torch_runtime_info,
+)
+from glove_handtracking.runtime.logging import configure_logging, startup_panel, timing_table
+from glove_handtracking.runtime.profiling import StageProfiler
+from glove_handtracking.runtime.queues import LatestQueue
+from glove_handtracking.segmentation.models import Segment, SegmentationResult
+from glove_handtracking.segmentation.roi import extract_roi, map_normalized_landmarks_to_frame
+from glove_handtracking.segmentation.tracking import TemporalMaskTracker
+from glove_handtracking.stream_capture import AsyncOpenCvCapture, FramePacket, repo_root
+from glove_handtracking.visualization import (
+    draw_landmarks,
+    fit_width,
+    overlay_mask,
+    put_status,
+)
+from glove_handtracking.web_stream import start_web_stream
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class WebPublishJob:
+    frame: np.ndarray
+    status: dict[str, Any]
+    config: dict[str, Any]
+
+
+class AsyncWebPublisher:
+    def __init__(self, web_control) -> None:
+        self.web_control = web_control
+        self.queue: LatestQueue[WebPublishJob] = LatestQueue(maxsize=2)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="web-publisher", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def submit(self, frame: np.ndarray, status: dict[str, Any], config: dict[str, Any]) -> None:
+        self.queue.put_latest(WebPublishJob(frame=frame, status=status, config=config))
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            job = self.queue.drain_latest()
+            if job is None:
+                time.sleep(0.005)
+                continue
+            self.web_control.publish(job.frame, job.status, job.config)
+
+
+_HAND_CONNECTIONS = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (0, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (5, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+    (9, 13),
+    (13, 14),
+    (14, 15),
+    (15, 16),
+    (13, 17),
+    (0, 17),
+    (17, 18),
+    (18, 19),
+    (19, 20),
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Streaming glove hand-tracking pipeline.")
+    parser.add_argument("--source", required=True, help="Camera index or video path.")
+    parser.add_argument("--model", default="models/hand_landmarker.task", help="MediaPipe task model.")
+    parser.add_argument("--config", default="configs/default.yaml", help="YAML tuning profile.")
+    parser.add_argument("--save-session", default=None, help="Directory for failure frames and profiles.")
+    parser.add_argument("--log-level", default="INFO", help="Console log level.")
+    parser.add_argument("--queue-size", type=int, default=4, help="Bounded decode queue size.")
+    parser.add_argument("--benchmark-mode", action="store_true", help="Process every frame without dropping.")
+    parser.add_argument(
+        "--realtime",
+        action="store_true",
+        help="Throttle file playback to source timestamps instead of running as fast as possible.",
+    )
+    parser.add_argument(
+        "--playback-rate",
+        type=float,
+        default=1.0,
+        help="Playback speed multiplier used with --realtime. 1.0 means recorded realtime.",
+    )
+    parser.add_argument("--processed-only", action="store_true", help="Compatibility flag; streaming mode uses one keypoint path.")
+    parser.add_argument("--no-tracker", action="store_true", help="Disable MediaPipe keypoints.")
+    parser.add_argument("--process-width", type=int, default=960, help="Resize frame before pipeline stages.")
+    parser.add_argument("--process-height", type=int, default=None, help="Optional fixed process height.")
+    parser.add_argument("--display-width", type=int, default=1600, help="Maximum displayed/web frame width.")
+    parser.add_argument("--display-mode", choices=["opencv", "web", "both", "none"], default="web")
+    parser.add_argument("--preprocess-backend", choices=["opencv-cpu", "opencv-opencl"], default="opencv-cpu")
+    parser.add_argument("--onnx-provider", action="append", default=[], help="Future ONNX provider hook.")
+    parser.add_argument("--torch-device", choices=["auto", "cpu", "cuda", "rocm"], default="auto")
+    parser.add_argument("--torch-dtype", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
+    parser.add_argument(
+        "--torch-compile",
+        choices=["none", "default", "reduce-overhead"],
+        default="none",
+        help="Reserved for torch segmenters; fixed-shape only.",
+    )
+    parser.add_argument(
+        "--segmenter",
+        choices=["none", "hsv-glove", "sam3", "sam3-lite-text-l", "efficientsam3"],
+        default="none",
+    )
+    parser.add_argument("--segment-prompts", default="blue glove", help="Comma-separated prompt text.")
+    parser.add_argument("--sam3-model", default=None, help="Local SAM/SAM-lite/EfficientSAM3 model path.")
+    parser.add_argument("--cache-text-embeds", action="store_true", help="Try prompt embedding cache.")
+    parser.add_argument("--sam-fallback-to-cpu", action="store_true", help="Allow CPU fallback for SAM backends.")
+    parser.add_argument("--segment-min-area", type=int, default=700)
+    parser.add_argument("--segment-top-k", type=int, default=3)
+    parser.add_argument("--segment-refresh", type=int, default=None, help="Keyframe interval.")
+    parser.add_argument(
+        "--segment-mode",
+        choices=["keyframe-track", "every-frame"],
+        default="keyframe-track",
+        help="Sparse keyframe segmentation plus tracking, or forced per-frame segmentation.",
+    )
+    parser.add_argument("--segment-width", type=int, default=384, help="Fixed segmenter input width.")
+    parser.add_argument("--segment-height", type=int, default=None, help="Fixed segmenter input height.")
+    parser.add_argument("--roi-expand", type=float, default=0.45)
+    parser.add_argument("--roi-size", type=int, default=256)
+    parser.add_argument(
+        "--keypoints-input",
+        choices=["processed-frame", "raw-crop", "masked-crop"],
+        default="masked-crop",
+    )
+    parser.add_argument("--roi-background", choices=["black", "white", "keep"], default="black")
+    parser.add_argument("--web-host", default="0.0.0.0")
+    parser.add_argument("--web-port", type=int, default=8765)
+    parser.add_argument("--timing-every", type=int, default=30)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    configure_logging(args.log_level)
+    root = repo_root()
+    cache_env = configure_repo_rocm_cache(root)
+    torch_info = torch_runtime_info()
+    torch_device = normalize_torch_device(args.torch_device)
+    torch_dtype = dtype_label(args.torch_dtype, torch_device)
+    args.segment_refresh = _default_refresh(args.segmenter, args.segment_refresh)
+    prompts = [item.strip() for item in args.segment_prompts.split(",") if item.strip()]
+    if len(prompts) > 1 and args.segmenter in {"sam3", "sam3-lite-text-l", "efficientsam3"}:
+        log.warning("multiple prompts currently cost multiple prompt paths; prefer one prompt for live mode")
+
+    session_dir = ensure_session_dirs(args.save_session)
+    recorder = SessionRecorder(session_dir)
+    config = load_config(args.config)
+    pipeline_config = _with_process_size(config, args.process_width, args.process_height)
+    preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
+
+    web_server = None
+    web_control = None
+    web_publisher = None
+    if args.display_mode in {"web", "both"}:
+        web_server, web_control = start_web_stream(args.web_host, args.web_port, session_dir)
+        web_publisher = AsyncWebPublisher(web_control)
+        web_publisher.start()
+
+    startup_panel(
+        "streaming pipeline",
+        {
+            "source": args.source,
+            "segmenter": args.segmenter,
+            "prompts": ", ".join(prompts) or "-",
+            "segment_refresh": args.segment_refresh,
+            "segment_width": args.segment_width,
+            "torch_device": torch_device,
+            "torch_dtype": torch_dtype,
+            "torch_compile": args.torch_compile,
+            "torch": torch_info.torch_version or torch_info.error,
+            "hip": torch_info.hip_version,
+            "gpu": torch_info.device_name,
+            "gcn_arch": torch_info.gcn_arch,
+            "realtime": args.realtime,
+            "playback_rate": args.playback_rate,
+            "web": f"http://{args.web_host}:{args.web_port}/" if web_control else "-",
+            "miopen_cache": cache_env["MIOPEN_CUSTOM_CACHE_DIR"],
+        },
+    )
+
+    capture = AsyncOpenCvCapture(
+        args.source,
+        queue_size=args.queue_size,
+        drop_old=True,
+        benchmark_mode=args.benchmark_mode,
+        realtime=args.realtime,
+        playback_rate=args.playback_rate,
+    )
+    segment_worker = AsyncSegmentationWorker(
+        segmenter_name=args.segmenter,
+        config=pipeline_config,
+        min_area=args.segment_min_area,
+        prompts=prompts,
+        sam_model=args.sam3_model,
+        provider_names=args.onnx_provider,
+        torch_device=torch_device,
+        cache_text_embeds=args.cache_text_embeds,
+        fallback_to_cpu=args.sam_fallback_to_cpu,
+        top_k=args.segment_top_k,
+    )
+    tracker = TemporalMaskTracker()
+    hand_tracker = None if args.no_tracker else HandTracker(args.model, pipeline_config, mode="video")
+    fps = FpsMeter()
+    profiler = StageProfiler()
+    paused = False
+    stop_requested = False
+    last_pipeline_frame: PipelineFrame | None = None
+    last_visual: np.ndarray | None = None
+    active_segmentation: SegmentationResult | None = None
+    last_segment_result_frame = -1
+    last_sam_error: str | None = None
+
+    capture.start()
+    segment_worker.start()
+
+    try:
+        while not stop_requested:
+            if web_control is not None:
+                config, pipeline_config, preprocessor, paused, stop_requested = _handle_web_commands(
+                    web_control,
+                    config,
+                    pipeline_config,
+                    preprocessor,
+                    args,
+                    recorder,
+                    last_pipeline_frame,
+                    last_visual,
+                    paused,
+                    stop_requested,
+                )
+
+            frame_packet = None if paused else capture.read(timeout=0.05)
+            if frame_packet is None:
+                if capture.eof:
+                    break
+                _publish_idle(web_publisher, last_visual, paused)
+                paused = _handle_opencv_keys(args, paused)
+                continue
+
+            with profiler.stage("preprocess"):
+                pipeline_frame = _preprocess_frame(frame_packet, preprocessor, pipeline_config, args)
+            last_pipeline_frame = pipeline_frame
+
+            seg_result = segment_worker.result_nowait()
+            if seg_result is not None:
+                last_sam_error = seg_result.error
+                profiler.add("segment_infer", seg_result.infer_ms)
+                if seg_result.segmentation is not None:
+                    active_segmentation = tracker.refresh(
+                        pipeline_frame.processed_bgr,
+                        _limit_segments(seg_result.segmentation, args.segment_top_k),
+                    )
+                    last_segment_result_frame = seg_result.frame_id
+
+            with profiler.stage("segment_submit_track"):
+                if _should_submit_segmentation(args, pipeline_frame.frame_id, segment_worker, active_segmentation):
+                    segment_worker.submit(_build_segmentation_job(pipeline_frame, args))
+                if args.segmenter == "none":
+                    active_segmentation = None
+                elif args.segment_mode == "every-frame":
+                    pass
+                elif active_segmentation is not None and not segment_worker.busy:
+                    tracked = tracker.track(pipeline_frame.processed_bgr)
+                    if tracked is not None:
+                        active_segmentation = _limit_segments(tracked, args.segment_top_k)
+
+            with profiler.stage("roi_keypoints"):
+                selected = _select_segment(active_segmentation)
+                roi_crop = (
+                    extract_roi(
+                        pipeline_frame.processed_bgr,
+                        selected,
+                        args.roi_expand,
+                        args.roi_size,
+                        args.roi_background,
+                    )
+                    if selected is not None
+                    else None
+                )
+                keypoint_result = _run_keypoints(hand_tracker, pipeline_frame, roi_crop, args)
+
+            with profiler.stage("visualize"):
+                visual = _visualize(
+                    pipeline_frame,
+                    active_segmentation,
+                    roi_crop,
+                    keypoint_result,
+                    args,
+                    fps.tick(),
+                    paused,
+                    last_segment_result_frame,
+                    last_sam_error,
+                )
+                last_visual = visual
+
+            status = {
+                "frame_id": pipeline_frame.frame_id,
+                "timestamp_ms": pipeline_frame.timestamp_ms,
+                "pipeline_fps": fps.fps,
+                "fps": fps.fps,
+                "paused": paused,
+                "segmenter": args.segmenter,
+                "segment_worker_busy": segment_worker.busy,
+                "segments": len(active_segmentation.segments) if active_segmentation else 0,
+                "last_segment_result_frame": last_segment_result_frame,
+                "last_sam_error": last_sam_error,
+                "keypoints": summarize_result(keypoint_result) if keypoint_result is not None else {},
+            }
+            if web_publisher is not None:
+                with profiler.stage("web_enqueue"):
+                    web_publisher.submit(visual, status, pipeline_config)
+            if args.display_mode in {"opencv", "both"}:
+                with profiler.stage("opencv_display"):
+                    cv2.imshow("glove-handtracking-stream", visual)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        stop_requested = True
+                    elif key == ord(" "):
+                        paused = not paused
+
+            if args.timing_every > 0 and pipeline_frame.frame_id % args.timing_every == 0:
+                decode_stats = capture.stats()
+                timing_table(
+                    f"timings frame={pipeline_frame.frame_id}",
+                    {
+                        **profiler.averages(),
+                        "decode_dropped": decode_stats.dropped,
+                        "segment_jobs_done": segment_worker.completed_jobs,
+                        "segment_jobs_dropped": segment_worker.dropped_jobs,
+                    },
+                )
+    finally:
+        capture.stop()
+        segment_worker.stop()
+        if hand_tracker is not None:
+            hand_tracker.close()
+        if web_publisher is not None:
+            web_publisher.stop()
+        if web_server is not None:
+            web_server.shutdown()
+        cv2.destroyAllWindows()
+
+
+def _default_refresh(segmenter: str, value: int | None) -> int:
+    if value is not None:
+        return max(1, value)
+    return {
+        "none": 1,
+        "hsv-glove": 1,
+        "sam3": 90,
+        "sam3-lite-text-l": 60,
+        "efficientsam3": 120,
+    }.get(segmenter, 60)
+
+
+def _with_process_size(config: dict[str, Any], width: int | None, height: int | None) -> dict[str, Any]:
+    patch: dict[str, Any] = {"preprocessing": {"resize": {}}}
+    if width is not None:
+        patch["preprocessing"]["resize"]["width"] = width
+    if height is not None:
+        patch["preprocessing"]["resize"]["height"] = height
+    return deep_merge(config, patch)
+
+
+def _preprocess_frame(
+    frame: FramePacket,
+    preprocessor: PreprocessingPipeline,
+    config: dict[str, Any],
+    args: argparse.Namespace,
+) -> PipelineFrame:
+    process_bgr = _resize_to(frame.bgr, args.process_width, args.process_height)
+    processed = preprocessor.apply(process_bgr)
+    return PipelineFrame(
+        frame_id=frame.frame_id,
+        timestamp_ms=frame.timestamp_ms,
+        raw_bgr=frame.bgr,
+        process_bgr=process_bgr,
+        processed_bgr=processed.image,
+        preprocess_mask=processed.mask,
+        profile=config.get("preprocessing", config),
+    )
+
+
+def _resize_to(image: np.ndarray, width: int | None, height: int | None) -> np.ndarray:
+    if width is None and height is None:
+        return image
+    source_h, source_w = image.shape[:2]
+    if width is None:
+        width = int(source_w * (height / source_h))
+    if height is None:
+        height = int(source_h * (width / source_w))
+    if width == source_w and height == source_h:
+        return image
+    return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+
+
+def _build_segmentation_job(frame: PipelineFrame, args: argparse.Namespace) -> SegmentationJob:
+    image = frame.processed_bgr
+    source_h, source_w = image.shape[:2]
+    seg_w = args.segment_width or source_w
+    seg_h = args.segment_height or int(source_h * (seg_w / source_w))
+    if seg_w != source_w or seg_h != source_h:
+        segment_image = cv2.resize(image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
+    else:
+        segment_image = image
+    return SegmentationJob(
+        frame_id=frame.frame_id,
+        timestamp_ms=frame.timestamp_ms,
+        image_bgr=segment_image,
+        output_shape=(source_h, source_w),
+        scale_x=source_w / segment_image.shape[1],
+        scale_y=source_h / segment_image.shape[0],
+    )
+
+
+def _should_submit_segmentation(
+    args: argparse.Namespace,
+    frame_id: int,
+    worker: AsyncSegmentationWorker,
+    current: SegmentationResult | None,
+) -> bool:
+    if args.segmenter == "none" or worker.busy:
+        return False
+    if args.segment_mode == "every-frame":
+        return True
+    return current is None or frame_id % args.segment_refresh == 0
+
+
+def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> SegmentationResult | None:
+    if segmentation is None:
+        return None
+    segments = sorted(segmentation.segments, key=lambda item: item.confidence * max(1, item.area), reverse=True)
+    if top_k > 0:
+        segments = segments[:top_k]
+    return SegmentationResult(segments)
+
+
+def _select_segment(segmentation: SegmentationResult | None) -> Segment | None:
+    if not segmentation or not segmentation.segments:
+        return None
+    return max(segmentation.segments, key=lambda item: item.confidence * max(1, item.area))
+
+
+def _run_keypoints(
+    hand_tracker: HandTracker | None,
+    frame: PipelineFrame,
+    roi_crop,
+    args: argparse.Namespace,
+):
+    if hand_tracker is None:
+        return None
+    if args.keypoints_input == "masked-crop" and roi_crop is not None:
+        return hand_tracker.detect(roi_crop.masked_image, int(frame.timestamp_ms))
+    if args.keypoints_input == "raw-crop" and roi_crop is not None:
+        return hand_tracker.detect(roi_crop.image, int(frame.timestamp_ms))
+    return hand_tracker.detect(frame.processed_bgr, int(frame.timestamp_ms))
+
+
+def _visualize(
+    frame: PipelineFrame,
+    segmentation: SegmentationResult | None,
+    roi_crop,
+    keypoint_result,
+    args: argparse.Namespace,
+    fps: float,
+    paused: bool,
+    last_segment_result_frame: int,
+    last_sam_error: str | None,
+) -> np.ndarray:
+    view = frame.processed_bgr.copy()
+    if segmentation is not None:
+        combined = _combined_mask(segmentation, view.shape[:2])
+        view = overlay_mask(view, combined, 35, enabled=True)
+        for segment in segmentation.segments:
+            x, y, w, h = segment.bbox
+            cv2.rectangle(view, (x, y), (x + w, y + h), (40, 220, 255), 2)
+            cv2.putText(
+                view,
+                f"{segment.label} {segment.confidence:.2f}",
+                (x, max(24, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (40, 220, 255),
+                2,
+                cv2.LINE_AA,
+            )
+    if keypoint_result is not None:
+        if roi_crop is not None and args.keypoints_input in {"raw-crop", "masked-crop"}:
+            view = _draw_roi_landmarks(view, keypoint_result, roi_crop)
+        else:
+            view = draw_landmarks(view, keypoint_result)
+    lines = [
+        f"frame: {frame.frame_id}  pipeline fps: {fps:.1f}  paused: {paused}",
+        f"segments: {len(segmentation.segments) if segmentation else 0}  keyframe: {last_segment_result_frame}",
+        "space pause/resume  q/esc quit",
+    ]
+    if last_sam_error:
+        lines.append(f"segment error: {last_sam_error[:100]}")
+    view = put_status(view, lines)
+    view = _append_roi_inset(view, roi_crop, keypoint_result, args)
+    return fit_width(view, args.display_width)
+
+
+def _draw_roi_landmarks(image: np.ndarray, result, roi_crop) -> np.ndarray:
+    output = image.copy()
+    for landmarks in getattr(result, "hand_landmarks", None) or []:
+        points = [(int(x), int(y)) for x, y in map_normalized_landmarks_to_frame(landmarks, roi_crop)]
+        for start, end in _HAND_CONNECTIONS:
+            if start < len(points) and end < len(points):
+                cv2.line(output, points[start], points[end], (255, 180, 0), 2, cv2.LINE_AA)
+        for point in points:
+            cv2.circle(output, point, 4, (0, 255, 80), -1, cv2.LINE_AA)
+    return output
+
+
+def _append_roi_inset(image: np.ndarray, roi_crop, keypoint_result, args: argparse.Namespace) -> np.ndarray:
+    pane_width = max(240, min(max(1, args.roi_size), image.shape[1] // 3))
+    pad = np.zeros((image.shape[0], pane_width, 3), dtype=np.uint8)
+    if roi_crop is None:
+        cv2.putText(
+            pad,
+            "no segment",
+            (18, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (180, 180, 180),
+            2,
+            cv2.LINE_AA,
+        )
+        return np.hstack([image, pad])
+
+    roi_view = roi_crop.masked_image if args.keypoints_input == "masked-crop" else roi_crop.image
+    roi_view = draw_landmarks(roi_view, keypoint_result) if keypoint_result is not None else roi_view.copy()
+    roi_view = _fit_box(roi_view, pane_width, image.shape[0])
+    y = max(0, (pad.shape[0] - roi_view.shape[0]) // 2)
+    x = max(0, (pad.shape[1] - roi_view.shape[1]) // 2)
+    pad[y : y + roi_view.shape[0], x : x + roi_view.shape[1]] = roi_view
+    return np.hstack([image, pad])
+
+
+def _fit_box(image: np.ndarray, max_width: int, max_height: int) -> np.ndarray:
+    height, width = image.shape[:2]
+    scale = min(max_width / width, max_height / height)
+    if abs(scale - 1.0) < 1e-9:
+        return image
+    return cv2.resize(
+        image,
+        (max(1, int(width * scale)), max(1, int(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _combined_mask(segmentation: SegmentationResult, shape: tuple[int, int]) -> np.ndarray:
+    mask = np.zeros(shape, dtype=np.uint8)
+    for segment in segmentation.segments:
+        segment_mask = segment.mask
+        if segment_mask.shape[:2] != shape:
+            segment_mask = cv2.resize(segment_mask, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+        mask = cv2.bitwise_or(mask, segment_mask)
+    return mask
+
+
+def _handle_web_commands(
+    web_control,
+    config: dict[str, Any],
+    pipeline_config: dict[str, Any],
+    preprocessor: PreprocessingPipeline,
+    args: argparse.Namespace,
+    recorder: SessionRecorder,
+    last_pipeline_frame: PipelineFrame | None,
+    last_visual: np.ndarray | None,
+    paused: bool,
+    stop_requested: bool,
+):
+    patch = web_control.consume_config_patch()
+    if patch:
+        config = deep_merge(config, patch)
+        pipeline_config = _with_process_size(config, args.process_width, args.process_height)
+        preprocessor = PreprocessingPipeline(pipeline_config, backend=args.preprocess_backend)
+    for command in web_control.consume_commands():
+        action = command.get("action")
+        if action == "pause":
+            paused = True
+        elif action == "resume":
+            paused = False
+        elif action == "toggle_pause":
+            paused = not paused
+        elif action == "stop":
+            stop_requested = True
+        elif action == "save_profile" and recorder.session_dir is not None:
+            save_yaml(recorder.session_dir / "profile_stream.yaml", pipeline_config)
+        elif action == "save_failure" and recorder.enabled and last_pipeline_frame is not None:
+            recorder.record_failure(
+                last_pipeline_frame.frame_id,
+                last_pipeline_frame.timestamp_ms,
+                last_pipeline_frame.raw_bgr,
+                last_visual if last_visual is not None else last_pipeline_frame.processed_bgr,
+                last_pipeline_frame.profile,
+                {},
+                {},
+                note="web command",
+            )
+    return config, pipeline_config, preprocessor, paused, stop_requested
+
+
+def _publish_idle(web_publisher: AsyncWebPublisher | None, last_visual: np.ndarray | None, paused: bool) -> None:
+    if web_publisher is not None and last_visual is not None:
+        web_publisher.submit(last_visual, {"paused": paused, "idle": True}, {})
+    time.sleep(0.005)
+
+
+def _handle_opencv_keys(args: argparse.Namespace, paused: bool) -> bool:
+    if args.display_mode not in {"opencv", "both"}:
+        return paused
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord(" "):
+        return not paused
+    return paused
+
+
+if __name__ == "__main__":
+    main()

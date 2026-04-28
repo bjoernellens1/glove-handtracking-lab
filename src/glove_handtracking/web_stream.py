@@ -164,7 +164,8 @@ def start_web_stream(host: str, port: int, session_dir: Path | None) -> tuple[Th
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not self._safe_write(body):
+                return
 
         def _write_stream(self) -> None:
             self.send_response(200)
@@ -175,11 +176,19 @@ def start_web_stream(host: str, port: int, session_dir: Path | None) -> tuple[Th
             self.end_headers()
             while True:
                 jpeg = control.broadcaster.wait_for_frame()
-                self.wfile.write(b"--frame\r\n")
-                self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii"))
-                self.wfile.write(jpeg)
-                self.wfile.write(b"\r\n")
+                try:
+                    if not self._safe_write(b"--frame\r\n"):
+                        return
+                    if not self._safe_write(b"Content-Type: image/jpeg\r\n"):
+                        return
+                    if not self._safe_write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")):
+                        return
+                    if not self._safe_write(jpeg):
+                        return
+                    if not self._safe_write(b"\r\n"):
+                        return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
         def _write_snapshot(self) -> None:
             jpeg = control.broadcaster.latest()
@@ -190,7 +199,8 @@ def start_web_stream(host: str, port: int, session_dir: Path | None) -> tuple[Th
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(jpeg)))
             self.end_headers()
-            self.wfile.write(jpeg)
+            if not self._safe_write(jpeg):
+                return
 
         def _handle_write_request(self) -> None:
             path = urlparse(self.path).path
@@ -237,7 +247,15 @@ def start_web_stream(host: str, port: int, session_dir: Path | None) -> tuple[Th
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not self._safe_write(body):
+                return
+
+        def _safe_write(self, data: bytes) -> bool:
+            try:
+                self.wfile.write(data)
+                return True
+            except (BrokenPipeError, ConnectionResetError):
+                return False
 
     server = ThreadingHTTPServer((host, port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -79,6 +79,140 @@ scripts/run_webcam.sh
 scripts/run_video.sh path/to/video.mp4
 ```
 
+## Streaming Pipeline
+
+The new streaming entrypoint is `glove_handtracking.stream_app`. It is designed for
+slow segmenters and high-resolution video:
+
+```text
+async OpenCV decode
+-> bounded latest-frame queue
+-> CPU/OpenCL preprocessing
+-> sparse async SAM/EfficientSAM3 keyframe refresh
+-> per-frame affine optical-flow mask tracking
+-> MediaPipe on processed frame or ROI crop
+-> non-blocking OpenCV/web visualization
+```
+
+The design goal is that video decode, web serving, and display do not block while a
+SAM-family refresh is still running. In live mode, old frames are dropped and the
+pipeline tracks the latest frame. Use `--benchmark-mode` when every frame must be
+processed. Use `--realtime` for video files when playback should be capped to the
+recorded timestamps; this throttles the decoder so it does not race through the
+file and fill/drop the queue.
+
+Fast HSV segmented ROI baseline:
+
+```bash
+uv run python -m glove_handtracking.stream_app \
+  --source "$VIDEO" \
+  --model models/hand_landmarker.task \
+  --config configs/blue_gloves_segmented.yaml \
+  --process-width 960 \
+  --display-mode web \
+  --segmenter hsv-glove \
+  --segment-top-k 3 \
+  --roi-expand 0.45 \
+  --roi-size 256 \
+  --keypoints-input masked-crop \
+  --roi-background black \
+  --web-host 0.0.0.0 \
+  --web-port 8765 \
+  --realtime \
+  --timing-every 30
+```
+
+Sparse SAM3-LiteText keyframe segmentation on ROCm:
+
+```bash
+source scripts/rocm_safe_env.sh
+
+uv run python -m glove_handtracking.stream_app \
+  --source "$VIDEO" \
+  --model models/hand_landmarker.task \
+  --config configs/blue_gloves_segmented.yaml \
+  --process-width 960 \
+  --display-mode web \
+  --segmenter sam3-lite-text-l \
+  --segment-prompts "blue glove" \
+  --sam3-model models/hf/yonigozlan_sam3-litetext-l \
+  --torch-device rocm \
+  --torch-dtype fp32 \
+  --torch-compile none \
+  --segment-width 384 \
+  --segment-refresh 120 \
+  --segment-top-k 3 \
+  --segment-mode keyframe-track \
+  --roi-expand 0.45 \
+  --roi-size 256 \
+  --keypoints-input masked-crop \
+  --roi-background black \
+  --web-host 0.0.0.0 \
+  --web-port 8765 \
+  --timing-every 30
+```
+
+EfficientSAM3 in the ROCm 7.2 container:
+
+```bash
+VIDEO="$VIDEO" WEB_PORT=8765 scripts/run_rocm72_container.sh bash -lc '
+scripts/setup_rocm72_container_deps.sh
+python -m glove_handtracking.stream_app \
+  --source "$VIDEO" \
+  --model models/hand_landmarker.task \
+  --config configs/blue_gloves_segmented.yaml \
+  --process-width 960 \
+  --display-mode web \
+  --segmenter efficientsam3 \
+  --segment-prompts "blue glove" \
+  --sam3-model models/hf/Simon7108528_EfficientSAM3 \
+  --torch-device rocm \
+  --torch-dtype fp32 \
+  --segment-width 384 \
+  --segment-refresh 120 \
+  --segment-top-k 3 \
+  --roi-expand 0.45 \
+  --roi-size 256 \
+  --keypoints-input masked-crop \
+  --roi-background black \
+  --web-host 0.0.0.0 \
+  --web-port 8765 \
+  --timing-every 30
+'
+```
+
+Open the web UI from the host at:
+
+```text
+http://127.0.0.1:8765/
+http://<machine-ip>:8765/
+```
+
+Streaming-specific options:
+
+- `--queue-size 4`: bounded decode queue size.
+- `--benchmark-mode`: disable live frame dropping and process every queued frame.
+- `--realtime`: throttle file playback to recorded timestamps instead of running as fast as possible.
+- `--playback-rate 1.0`: speed multiplier for `--realtime`; use `0.5` for half speed or `2.0` for 2x.
+- `--segment-mode keyframe-track|every-frame`: sparse keyframe refresh with tracking, or force segmentation submissions whenever the worker is free.
+- `--segment-refresh 120`: keyframe interval for expensive segmenters.
+- `--segment-width 384 --segment-height N`: fixed segmentation input size. Keep this stable on ROCm.
+- `--segment-top-k 3`: prune masks before scaling, drawing, ROI extraction, and keypoints.
+- `--torch-device auto|cpu|cuda|rocm`: PyTorch device for SAM-family segmenters. ROCm uses PyTorch's `cuda` device internally.
+- `--torch-dtype auto|fp32|bf16|fp16`: dtype policy. Use `fp32` first on ROCm, then try bf16/fp16.
+- `--torch-compile none|default|reduce-overhead`: reserved for fixed-shape torch segmenters. Default is `none`.
+- `--timing-every 30`: print Rich timing tables for preprocess, segmentation, tracking, ROI/keypoints, visualization, and web publish.
+- `--display-mode web|opencv|both|none`: browser UI, OpenCV window, both, or headless.
+
+The stream app creates repo-local ROCm caches by default:
+
+```text
+.cache/miopen
+.cache/torchinductor
+```
+
+This avoids repeatedly JIT-compiling into unstable global cache locations.
+
 ## Example Commands
 
 Example video used during development:
@@ -148,17 +282,18 @@ Check local backend capabilities:
 uv run python -m glove_handtracking.backend_info
 ```
 
-Segment blue gloves first, run MediaPipe on the masked ROI crop, and serve the result as a local MJPEG stream:
+Segment blue gloves first, recolor only the selected segment, run MediaPipe on the masked ROI crop, and serve the result as a local MJPEG stream:
 
 ```bash
 uv run python -m glove_handtracking.app \
   --source "$VIDEO" \
   --model models/hand_landmarker.task \
-  --config configs/blue_gloves.yaml \
+  --config configs/blue_gloves_segmented.yaml \
   --processed-only \
   --process-width 960 \
   --display-width 1600 \
   --segmenter hsv-glove \
+  --segment-top-k 3 \
   --roi-expand 0.35 \
   --roi-size 384 \
   --keypoints-input masked-crop \
@@ -172,11 +307,12 @@ Webserver-only display mode with browser controls and spacebar pause/resume:
 uv run python -m glove_handtracking.app \
   --source "$VIDEO" \
   --model models/hand_landmarker.task \
-  --config configs/blue_gloves.yaml \
+  --config configs/blue_gloves_segmented.yaml \
   --processed-only \
   --process-width 960 \
   --display-mode web \
   --segmenter hsv-glove \
+  --segment-top-k 3 \
   --roi-expand 0.35 \
   --roi-size 384 \
   --keypoints-input masked-crop \
@@ -284,49 +420,124 @@ For quieter MediaPipe/TensorFlow native logs:
 source scripts/quiet_env.sh
 ```
 
-Run SAM3 segmentation with the web API:
+Run full SAM3 as a sparse keyframe segmenter. This is the heaviest backend, so keep one prompt, low segment resolution, top-k pruning, and a long refresh interval:
 
 ```bash
-uv run python -m glove_handtracking.app \
+uv run python -m glove_handtracking.stream_app \
   --source "$VIDEO" \
   --model models/hand_landmarker.task \
   --config configs/blue_gloves_segmented.yaml \
-  --processed-only \
   --process-width 960 \
-  --display-width 1600 \
+  --display-mode web \
   --segmenter sam3 \
-  --segment-prompts "blue glove,black glove,gloved hand" \
+  --segment-prompts "blue glove" \
   --sam3-model models/hf/facebook_sam3 \
-  --onnx-provider rocm \
-  --roi-expand 0.35 \
-  --roi-size 384 \
+  --torch-device rocm \
+  --torch-dtype fp32 \
+  --torch-compile none \
+  --segment-width 384 \
+  --segment-refresh 120 \
+  --segment-top-k 3 \
+  --segment-mode keyframe-track \
+  --roi-expand 0.45 \
+  --roi-size 256 \
   --keypoints-input masked-crop \
   --roi-background black \
-  --web-port 8765
+  --web-host 0.0.0.0 \
+  --web-port 8765 \
+  --realtime \
+  --timing-every 30
 ```
 
-For live use, run prompt segmentation as an occasional refresh and track masks between refreshes:
+Run SAM3-LiteText. This is usually the best Transformers text-prompt path on the host ROCm environment:
 
 ```bash
-uv run python -m glove_handtracking.app \
+uv run python -m glove_handtracking.stream_app \
   --source "$VIDEO" \
   --model models/hand_landmarker.task \
   --config configs/blue_gloves_segmented.yaml \
-  --processed-only \
   --process-width 960 \
   --display-mode web \
   --segmenter sam3-lite-text-l \
   --segment-prompts "blue glove" \
   --sam3-model models/hf/yonigozlan_sam3-litetext-l \
-  --onnx-provider rocm \
-  --segment-refresh 30 \
-  --segment-width 512 \
-  --roi-expand 0.35 \
-  --roi-size 384 \
+  --torch-device rocm \
+  --torch-dtype fp32 \
+  --torch-compile none \
+  --segment-width 384 \
+  --segment-refresh 90 \
+  --segment-top-k 3 \
+  --segment-mode keyframe-track \
+  --roi-expand 0.45 \
+  --roi-size 256 \
   --keypoints-input masked-crop \
   --roi-background black \
-  --web-port 8765
+  --web-host 0.0.0.0 \
+  --web-port 8765 \
+  --realtime \
+  --timing-every 30
 ```
+
+Run EfficientSAM3 inside the ROCm 7.2 container. This backend currently depends on the container path; keep `sam3-lite-text-l` on the host and use the container mainly for EfficientSAM3 experiments:
+
+```bash
+VIDEO="$VIDEO" WEB_PORT=8765 scripts/run_rocm72_container.sh bash -lc '
+scripts/setup_rocm72_container_deps.sh
+python -m glove_handtracking.stream_app \
+  --source "$VIDEO" \
+  --model models/hand_landmarker.task \
+  --config configs/blue_gloves_segmented.yaml \
+  --process-width 960 \
+  --display-mode web \
+  --segmenter efficientsam3 \
+  --segment-prompts "blue glove" \
+  --sam3-model models/hf/Simon7108528_EfficientSAM3 \
+  --torch-device rocm \
+  --torch-dtype fp32 \
+  --torch-compile none \
+  --segment-width 384 \
+  --segment-refresh 120 \
+  --segment-top-k 3 \
+  --segment-mode keyframe-track \
+  --roi-expand 0.45 \
+  --roi-size 256 \
+  --keypoints-input masked-crop \
+  --roi-background black \
+  --web-host 0.0.0.0 \
+  --web-port 8765 \
+  --realtime \
+  --timing-every 30
+'
+```
+
+When comparing segmentation cost, change one variable at a time:
+
+```text
+segment-width:    384 -> 512 -> 640
+segment-refresh:  120 -> 60 -> 30
+roi-size:         256 -> 384
+prompt count:     1 -> 2 -> 3
+```
+
+Current run option reference:
+
+- `--segmenter hsv-glove|sam3|sam3-lite-text-l|efficientsam3`: segmentation frontend.
+- `--torch-device auto|cpu|cuda|rocm`: PyTorch device for SAM-family backends.
+- `--onnx-provider`: reserved for future ONNX Runtime detector/keypoint backends; it does not run SAM through ONNX Runtime.
+- `--segment-prompts "blue glove"`: prompt text for SAM-family backends. Multiple prompts currently mean multiple prompt passes.
+- `--segment-width 384`: downscale segmentation input before SAM/HVS segmentation and map masks back.
+- `--segment-refresh N`: run the expensive segmenter every N frames and track masks between refreshes.
+- `--segment-top-k 3`: keep only the top K segment candidates before scaling, tracking, drawing, or ROI extraction.
+- `--segment-select largest|lower-half|nearest-point|largest-in-roi|left-half|right-half`: choose the ROI segment.
+- `--segment-roi x,y,w,h`: prefer segments intersecting a fixed processed-frame ROI.
+- `--segment-point x,y`: prefer the segment nearest a processed-frame point.
+- `--keypoints-input masked-crop|raw-crop|processed-frame|full-frame`: image passed to MediaPipe.
+- `--roi-expand 0.45`: expand segment bbox before crop.
+- `--roi-size 256`: max crop side passed to MediaPipe.
+- `--roi-background black|white|keep`: fill outside the segment mask for masked-crop mode.
+- `--timing-every 30`: print decode, preprocess, segment, track, ROI, MediaPipe, visualization, and display timings.
+- `--display-mode gui|web|both`: OpenCV window, web stream, or both.
+- `--web-host 0.0.0.0 --web-port 8765`: expose the stream/API on the network.
 
 Use the ROCm 7.2 container to test EfficientSAM3 on a newer ROCm stack:
 
@@ -340,8 +551,7 @@ python scripts/check_sam3_rocm.py efficientsam3
 ```
 
 If Hugging Face returns an access error, accept the `facebook/sam3` model terms and run `huggingface-cli login`.
-If you prefer the lighter text-prompt frontend, swap `--segmenter sam3` for `--segmenter sam3-lite-text-l` and point `--sam3-model` at `models/hf/yonigozlan_sam3-litetext-l`. For the distilled runtime-oriented model, use `--segmenter efficientsam3` and `models/hf/Simon7108528_EfficientSAM3`.
-EfficientSAM3 also needs the upstream `sam3` code package installed once with `scripts/setup_efficientsam3_code.sh`.
+If you prefer the lighter text-prompt frontend, swap `--segmenter sam3` for `--segmenter sam3-lite-text-l` and point `--sam3-model` at `models/hf/yonigozlan_sam3-litetext-l`. For the distilled runtime-oriented model, use `--segmenter efficientsam3` and `models/hf/Simon7108528_EfficientSAM3` inside the ROCm 7.2 container. EfficientSAM3 also needs the upstream `sam3` code package installed once with `scripts/setup_efficientsam3_code.sh`.
 
 The `facebook/sam3` repository is gated, so a Hugging Face token with accepted model terms is required before weights can be downloaded.
 
@@ -352,8 +562,7 @@ uv run python scripts/check_sam3_rocm.py sam3-lite-text-l
 uv run python scripts/check_sam3_rocm.py efficientsam3
 ```
 
-On this ROCm workstation, `sam3-lite-text-l` runs on the AMD GPU path. `efficientsam3` loads and falls back to CPU if the local MIOpen stack rejects the current checkpoint/backend combination.
-The ROCm 7.2 container fixes the local EfficientSAM3 MIOpen batchnorm failure in testing. The same container was slower for `sam3-lite-text-l` than the host ROCm nightly, so keep `sam3-lite-text-l` on the host and use the container mainly for EfficientSAM3 experiments.
+On this ROCm workstation, `sam3-lite-text-l` runs on the AMD GPU path. `efficientsam3` should be run in the ROCm 7.2 container, which avoids the local MIOpen batchnorm failure seen on the host stack. The same container was slower for `sam3-lite-text-l` than the host ROCm nightly, so keep `sam3-lite-text-l` on the host and use the container mainly for EfficientSAM3 experiments.
 
 Preprocessing UI without MediaPipe:
 

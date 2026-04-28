@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import sys
+import warnings
 from pathlib import Path
 from typing import Any
-import warnings
 
 import cv2
 import numpy as np
@@ -65,26 +66,32 @@ class EfficientSam3Segmenter:
         return SegmentationResult(segments=all_segments)
 
     def _load_model(self, device: str) -> None:
+        self._ensure_local_sam3_checkout()
         import torch  # noqa: PLC0415
         from sam3.model.sam3_image_processor import Sam3Processor  # noqa: PLC0415
-        from sam3.model_builder import build_sam3_image_model  # noqa: PLC0415
+        from sam3.model_builder import build_efficientsam3_image_model  # noqa: PLC0415
         import sam3 as sam3_pkg  # noqa: PLC0415
 
         resolved_device = self._resolve_device(device, torch)
         checkpoint_path = self._resolve_checkpoint_path()
+        model_spec = self._model_spec_from_checkpoint(checkpoint_path)
         bpe_path = Path(sam3_pkg.__file__).resolve().parent / "assets" / "bpe_simple_vocab_16e6.txt.gz"
         if not bpe_path.exists():
             raise FileNotFoundError(f"SAM3 BPE vocabulary not found: {bpe_path}")
 
-        self.model = build_sam3_image_model(
+        self.model = build_efficientsam3_image_model(
             bpe_path=str(bpe_path),
             checkpoint_path=str(checkpoint_path),
             load_from_HF=False,
             enable_segmentation=True,
             enable_inst_interactivity=False,
             compile=False,
-            text_encoder_type=self.text_encoder_type,
-            text_encoder_context_length=self.text_encoder_context_length,
+            backbone_type=model_spec["backbone_type"],
+            model_name=model_spec["model_name"],
+            text_encoder_type=model_spec["text_encoder_type"],
+            text_encoder_context_length=model_spec["text_encoder_context_length"],
+            text_encoder_pos_embed_table_size=model_spec["text_encoder_context_length"],
+            interpolate_pos_embed=False,
             device=resolved_device,
         )
         self.model.to(resolved_device)
@@ -97,11 +104,47 @@ class EfficientSam3Segmenter:
         self.torch = torch
         self._resolved_device = resolved_device
 
+    @staticmethod
+    def _ensure_local_sam3_checkout() -> None:
+        try:
+            import sam3  # noqa: PLC0415
+            _ = sam3  # keep local import to satisfy linters when already installed
+            return
+        except ModuleNotFoundError:
+            pass
+
+        repo_root = Path(__file__).resolve().parents[3]
+        candidates = [
+            repo_root / "external" / "efficientsam3",
+            repo_root / "external" / "efficientsam3" / "sam3",
+        ]
+        for candidate in candidates:
+            if candidate.exists() and str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate.parent if candidate.name == "sam3" else candidate))
+        try:
+            import sam3  # noqa: PLC0415
+            _ = sam3
+        except ModuleNotFoundError as exc:
+            if exc.name != "sam3":
+                raise ModuleNotFoundError(
+                    f"Could import local 'sam3', but dependency '{exc.name}' is missing. "
+                    "Run scripts/setup_efficientsam3_code.sh."
+                ) from exc
+            raise ModuleNotFoundError(
+                "Could not import 'sam3'. Run scripts/setup_efficientsam3_code.sh or keep the "
+                "repo-local external/efficientsam3 checkout in place."
+            ) from exc
+
     def _resolve_checkpoint_path(self) -> Path:
         if self.model_path.is_file():
             return self.model_path
 
         candidates = [
+            self.model_path / "stage1_all_converted" / "efficient_sam3_tinyvit_11m_mobileclip_s1.pth",
+            self.model_path / "stage1_all_converted" / "efficient_sam3_tinyvit_5m_mobileclip_s1.pth",
+            self.model_path / "stage1_all_converted" / "efficient_sam3_efficientvit-b0_mobileclip_s1.pth",
+            self.model_path / "stage1_all_converted" / "efficient_sam3_efficientvit-b1_mobileclip_s1.pth",
+            self.model_path / "stage1_all_converted" / "efficient_sam3_repvit-m0_9_mobileclip_s1.pth",
             self.model_path / "stage1_all_converted" / "efficient_sam3_tinyvit_s.pt",
             self.model_path / "stage1_all_converted" / "efficient_sam3_tinyvit_l.pt",
             self.model_path / "stage1_all_converted" / "efficient_sam3_efficientvit_s.pt",
@@ -116,6 +159,89 @@ class EfficientSam3Segmenter:
             f"Could not find an EfficientSAM3 checkpoint under {self.model_path}. "
             "Expected one of the staged weight files in stage1_all_converted/."
         )
+
+    def _model_spec_from_checkpoint(self, checkpoint_path: Path) -> dict[str, Any]:
+        name = checkpoint_path.name
+        if "ctx16" in name:
+            context_length = 16
+        elif "ctx32" in name:
+            context_length = 32
+        elif "stage1_all_converted" in checkpoint_path.parts:
+            context_length = 77
+        else:
+            context_length = self.text_encoder_context_length
+        text_encoder = self.text_encoder_type
+        if "mobileclip_s1" in name:
+            text_encoder = "MobileCLIP-S1"
+        elif "mobileclip_s0" in name:
+            text_encoder = "MobileCLIP-S0"
+        elif "mobileclip2_l" in name:
+            text_encoder = "MobileCLIP2-L"
+
+        if "tinyvit_5m" in name or "tinyvit_s" in name:
+            return {
+                "backbone_type": "tinyvit",
+                "model_name": "5m",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "tinyvit_21m" in name or "tinyvit_l" in name:
+            return {
+                "backbone_type": "tinyvit",
+                "model_name": "21m",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "tinyvit_11m" in name or "tinyvit_m" in name or "tiny_vit_11m" in name:
+            return {
+                "backbone_type": "tinyvit",
+                "model_name": "11m",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "efficientvit-b0" in name or "efficientvit_s" in name:
+            return {
+                "backbone_type": "efficientvit",
+                "model_name": "b0",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "efficientvit-b1" in name or "efficientvit_m" in name:
+            return {
+                "backbone_type": "efficientvit",
+                "model_name": "b1",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "efficientvit-b2" in name or "efficientvit_l" in name:
+            return {
+                "backbone_type": "efficientvit",
+                "model_name": "b2",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "repvit-m0_9" in name or "repvit_s" in name:
+            return {
+                "backbone_type": "repvit",
+                "model_name": "m0.9",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "repvit-m1_1" in name or "repvit_m" in name:
+            return {
+                "backbone_type": "repvit",
+                "model_name": "m1.1",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        if "repvit-m2_3" in name or "repvit_l" in name:
+            return {
+                "backbone_type": "repvit",
+                "model_name": "m2.3",
+                "text_encoder_type": text_encoder,
+                "text_encoder_context_length": context_length,
+            }
+        raise ValueError(f"Could not infer EfficientSAM3 model spec from checkpoint: {checkpoint_path}")
 
     @staticmethod
     def _resolve_device(device: str, torch_module: Any):
@@ -141,7 +267,7 @@ class EfficientSam3Segmenter:
             if area <= 0:
                 continue
             bbox = EfficientSam3Segmenter._bbox(mask_np, boxes[index] if index < len(boxes) else None)
-            score = float(scores[index].detach().cpu().item()) if index < len(scores) and hasattr(scores[index], "detach") else float(scores[index]) if index < len(scores) else 1.0
+            score = self._score_at(scores, index)
             if area < self.min_area:
                 continue
             segments.append(
@@ -164,6 +290,15 @@ class EfficientSam3Segmenter:
         if mask_np.dtype != np.bool_:
             mask_np = mask_np > 0
         return mask_np.astype(np.uint8) * 255
+
+    @staticmethod
+    def _score_at(scores, index: int) -> float:
+        if index >= len(scores):
+            return 1.0
+        score = scores[index]
+        if hasattr(score, "detach"):
+            return float(score.detach().cpu().item())
+        return float(score)
 
     @staticmethod
     def _bbox(mask: np.ndarray, box) -> tuple[int, int, int, int]:

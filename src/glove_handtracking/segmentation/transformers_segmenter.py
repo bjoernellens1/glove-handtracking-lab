@@ -33,14 +33,18 @@ class TransformersPromptSegmenter:
         self.cache_text_embeds = cache_text_embeds
 
         import torch  # noqa: PLC0415
-        from transformers import AutoModel, AutoProcessor  # noqa: PLC0415
+        from transformers import AutoConfig, AutoModel, AutoProcessor  # noqa: PLC0415
 
         self.torch = torch
         self.device = self._resolve_device(device)
+        self.model_config = AutoConfig.from_pretrained(model_path)
+        self._reject_unsupported_model_config()
         self.processor = AutoProcessor.from_pretrained(model_path)
         self.model = AutoModel.from_pretrained(model_path).to(self.device)
         self.model.eval()
         self._text_embeds_by_prompt = self._precompute_text_embeds() if cache_text_embeds else {}
+        if cache_text_embeds and not self._text_embeds_by_prompt:
+            print("WARNING: text embedding cache requested but not active for this model.")
 
     def segment(self, frame: np.ndarray) -> SegmentationResult:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -58,16 +62,21 @@ class TransformersPromptSegmenter:
         prompt: str,
     ) -> list[Segment]:
         text_embeds = self._text_embeds_by_prompt.get(prompt)
-        inputs = self.processor(images=image, return_tensors="pt").to(self.device)
+        image_inputs = self.processor(images=image, return_tensors="pt").to(self.device)
         with self.torch.inference_mode():
             if text_embeds is not None:
-                outputs = self.model(pixel_values=inputs["pixel_values"], text_embeds=text_embeds)
+                outputs = self.model(pixel_values=image_inputs["pixel_values"], text_embeds=text_embeds)
             else:
-                prompt_inputs = self.processor(images=image, text=prompt, return_tensors="pt").to(self.device)
-                outputs = self.model(**prompt_inputs)
-                inputs = prompt_inputs
+                if not hasattr(self.processor, "tokenizer"):
+                    raise RuntimeError("Selected SAM3 processor does not expose a tokenizer.")
+                text_inputs = self.processor.tokenizer(prompt, return_tensors="pt").to(self.device)
+                outputs = self.model(
+                    pixel_values=image_inputs["pixel_values"],
+                    input_ids=text_inputs["input_ids"],
+                    attention_mask=text_inputs.get("attention_mask"),
+                )
 
-        post = self._post_process(outputs, inputs, image_shape)
+        post = self._post_process(outputs, image_inputs, image_shape)
         masks = post.get("masks", [])
         boxes = post.get("boxes", [])
         scores = post.get("scores", [])
@@ -136,6 +145,17 @@ class TransformersPromptSegmenter:
                 return {}
             text_embeds_by_prompt[prompt] = text_outputs.pooler_output
         return text_embeds_by_prompt
+
+    def _reject_unsupported_model_config(self) -> None:
+        model_type = getattr(self.model_config, "model_type", "")
+        architecture_names = set(getattr(self.model_config, "architectures", []) or [])
+        if model_type == "sam3_video" or "Sam3VideoModel" in architecture_names:
+            raise RuntimeError(
+                "The configured SAM3 checkpoint is a video model and requires a Transformers "
+                "inference_session. The current streaming segmenter supports image text-prompt "
+                "models only. Use --segmenter sam3-lite-text-l for the Transformers image path, "
+                "or add a dedicated SAM3 video-session backend before using this checkpoint."
+            )
 
     @staticmethod
     def _to_mask(mask, image_shape: tuple[int, int]) -> np.ndarray:
