@@ -143,6 +143,7 @@ def parse_args() -> argparse.Namespace:
         default="none",
         help="Reserved for torch segmenters; fixed-shape only.",
     )
+    parser.add_argument("--gpu-sync-timing", action="store_true", help="Enable torch.cuda.synchronize() around segmentation timing (off by default).")
     parser.add_argument(
         "--segmenter",
         choices=[
@@ -178,7 +179,7 @@ def parse_args() -> argparse.Namespace:
         choices=["processed-frame", "raw-crop", "masked-crop"],
         default="masked-crop",
     )
-    parser.add_argument("--roi-background", choices=["black", "white", "keep"], default="black")
+    parser.add_argument("--roi-background", choices=["black", "white", "dim", "keep"], default="black")
     parser.add_argument("--web-host", default="0.0.0.0")
     parser.add_argument("--web-port", type=int, default=8765)
     parser.add_argument("--timing-every", type=int, default=30)
@@ -256,6 +257,7 @@ def main() -> None:
         sam_model=args.sam3_model,
         provider_names=args.onnx_provider,
         torch_device=torch_device,
+        torch_dtype=torch_dtype,
         cache_text_embeds=args.cache_text_embeds,
         fallback_to_cpu=args.sam_fallback_to_cpu,
         top_k=args.segment_top_k,
@@ -328,9 +330,13 @@ def main() -> None:
 
             with profiler.stage("roi_keypoints"):
                 selected = _select_segment(active_segmentation)
+                # Extract ROI from the resized-only frame (not the fully preprocessed
+                # frame) so MediaPipe receives a natural-looking crop rather than one
+                # with global HSV / contrast / gamma baked in.
+                roi_source = pipeline_frame.process_bgr if args.segmenter not in ("none",) else pipeline_frame.processed_bgr
                 roi_crop = (
                     extract_roi(
-                        pipeline_frame.processed_bgr,
+                        roi_source,
                         selected,
                         args.roi_expand,
                         args.roi_size,

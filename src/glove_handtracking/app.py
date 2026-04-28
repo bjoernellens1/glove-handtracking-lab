@@ -20,7 +20,6 @@ from glove_handtracking.metrics import FpsMeter, summarize_result
 from glove_handtracking.preprocessing import PreprocessingPipeline
 from glove_handtracking.recording import SessionRecorder
 from glove_handtracking.segmentation import create_segmenter
-from glove_handtracking.segmentation.colorize import colorize_segments
 from glove_handtracking.segmentation.hsv_segmenter import segments_from_mask
 from glove_handtracking.segmentation.models import SegmentationResult
 from glove_handtracking.segmentation.roi import extract_roi
@@ -181,7 +180,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--roi-background",
-        choices=["black", "white", "keep"],
+        choices=["black", "white", "dim", "keep"],
         default="black",
         help="Background fill outside segment mask for masked-crop mode.",
     )
@@ -327,11 +326,10 @@ def main() -> None:
                     if segment_tracker and tracker_refresh is not None:
                         segment_tracker.refresh(tracker_refresh[0], tracker_refresh[1])
                     keypoint_segments = segmentation.segments[:1]
-                    keypoint_source_image = colorize_segments(
-                        processed.image,
-                        keypoint_segments,
-                        current_config,
-                    )
+                    # Use the natural processed image for keypoints, not the
+                    # colorized/cropped version.  The colorized visualisation is
+                    # built separately so MediaPipe receives natural-looking input.
+                    keypoint_source_image = processed.image
                     roi_crop = extract_roi(
                         keypoint_source_image,
                         keypoint_segments[0],

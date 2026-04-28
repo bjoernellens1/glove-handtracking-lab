@@ -18,11 +18,18 @@ def extract_roi(
     crop = frame[y : y + h, x : x + w]
     mask_crop = segment.mask[y : y + h, x : x + w]
     masked_crop = _apply_background(crop, mask_crop, background)
+
+    pad_x, pad_y = 0, 0
+    out_w, out_h = crop.shape[1], crop.shape[0]
     scale = 1.0
+
     if output_size > 0:
-        crop, scale = _resize_keep_aspect(crop, output_size)
-        masked_crop, _ = _resize_keep_aspect(masked_crop, output_size)
-        mask_crop, _ = _resize_keep_aspect(mask_crop, output_size)
+        # Use square letterbox for MediaPipe's benefit.
+        crop, scale, pad_x, pad_y = letterbox_square(crop, output_size, fill=0)
+        masked_crop, _, _, _ = letterbox_square(masked_crop, output_size, fill=0)
+        mask_crop, _, _, _ = letterbox_square(mask_crop, output_size, fill=0)
+        out_w = out_h = output_size
+
     return RoiCrop(
         image=crop,
         masked_image=masked_crop,
@@ -30,11 +37,11 @@ def extract_roi(
         bbox=(x, y, w, h),
         source_segment=segment,
         scale=scale,
-        pad_x=0,
-        pad_y=0,
+        pad_x=pad_x,
+        pad_y=pad_y,
         output_size=output_size,
-        output_width=crop.shape[1],
-        output_height=crop.shape[0],
+        output_width=out_w,
+        output_height=out_h,
     )
 
 
@@ -59,7 +66,11 @@ def _apply_background(crop: np.ndarray, mask: np.ndarray, background: str) -> np
         return crop.copy()
     if background == "white":
         output = np.full_like(crop, 255)
-    else:
+    elif background == "dim":
+        # Dim the background to ~25 % of original: preserves context
+        # while still emphasising the glove.
+        output = (crop * 0.25).astype(np.uint8)
+    else:  # black
         output = np.zeros_like(crop)
     return np.where(mask[:, :, None] > 0, crop, output).astype(np.uint8)
 
@@ -94,16 +105,3 @@ def map_normalized_landmarks_to_frame(landmarks, roi_crop: RoiCrop) -> list[tupl
         frame_y = roi_y + (crop_y - roi_crop.pad_y) / scale
         points.append((frame_x, frame_y))
     return points
-
-
-def _resize_keep_aspect(image: np.ndarray, max_side: int) -> tuple[np.ndarray, float]:
-    height, width = image.shape[:2]
-    scale = max_side / max(height, width)
-    if abs(scale - 1.0) < 1e-9:
-        return image, 1.0
-    resized = cv2.resize(
-        image,
-        (max(1, int(width * scale)), max(1, int(height * scale))),
-        interpolation=cv2.INTER_AREA,
-    )
-    return resized, scale

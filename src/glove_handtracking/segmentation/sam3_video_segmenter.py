@@ -11,28 +11,36 @@ from glove_handtracking.segmentation.models import Segment, SegmentationResult
 
 class Sam3VideoSegmenter:
     """
-    Stateful video-segmenter backend using Sam3VideoModel.
+    Stateful video-segmenter backend using :class:`Sam3VideoModel`.
 
-    This is the primary tracker for glove tracking: it owns an inference
+    This is the **primary tracker** for glove tracking: it owns an inference
     session with video memory and propagates object masks across frames.
-    Use ``initialize()`` on the first keyframe, then ``step()`` on each
-    subsequent frame. Use ``repair()`` to re-initialize after tracking loss.
+    Use :meth:`initialize` on the first keyframe, then :meth:`step` on each
+    subsequent frame. Use :meth:`repair` to re-initialize after tracking loss.
 
-    The underlying model is ``Sam3VideoModel`` with ``Sam3VideoProcessor``
-    from transformers. It accepts text prompts and automatically tracks all
-    objects matching the concept.
+    **Key properties**
+
+    * ``is_stateful_video = True`` — signals to the app loop that this
+      segmenter is a video tracker, not a stateless image segmenter.
+      The app loop should call ``step()`` every processed frame and
+      **not** use ``TemporalMaskTracker`` alongside this backend.
+    * ``max_masks`` — pre-filter top-K masks by score **before** CPU
+      transfer so we avoid expensive ``.cpu().numpy()`` on discarded masks.
     """
 
     name = "sam3-video"
+    is_stateful_video = True
 
     def __init__(
         self,
         model_path: str,
         prompts: list[str],
         device: str = "auto",
+        torch_dtype: str = "auto",
         threshold: float = 0.5,
         mask_threshold: float = 0.5,
         min_area: int = 700,
+        max_masks: int = 3,
     ) -> None:
         if not model_path:
             raise ValueError("model_path is required")
@@ -41,15 +49,17 @@ class Sam3VideoSegmenter:
         self.threshold = threshold
         self.mask_threshold = mask_threshold
         self.min_area = min_area
+        self.max_masks = max(max_masks, 1)
 
         import torch  # noqa: PLC0415
 
         self._torch = torch
         self._device = self._resolve_device(device)
+        self._dtype = self._resolve_dtype(torch_dtype)
 
         from transformers import Sam3VideoModel, Sam3VideoProcessor  # noqa: PLC0415
 
-        self._model = Sam3VideoModel.from_pretrained(model_path).to(self._device)
+        self._model = Sam3VideoModel.from_pretrained(model_path).to(self._device, dtype=self._dtype)
         self._model.eval()
         self._processor = Sam3VideoProcessor.from_pretrained(model_path)
 
@@ -65,12 +75,13 @@ class Sam3VideoSegmenter:
         Initialize video tracking on the first keyframe.
 
         Creates a fresh inference session, adds one or more text prompts,
-        and returns initial segmentation masks.
+        and returns initial segmentation masks.  Call this **once** on
+        the first frame the tracker should start from.
         """
         self._frame_idx = 0
         self._session = self._processor.init_video_session(
             inference_device=self._device,
-            dtype=self._torch.float32,
+            dtype=self._dtype,
         )
         for prompt in (prompts or self.prompts):
             self._session = self._processor.add_text_prompt(
@@ -87,7 +98,7 @@ class Sam3VideoSegmenter:
         """
         if self._session is None:
             raise RuntimeError(
-                "Video session not initialized. Call ``initialize()`` on the "
+                "Video session not initialized.  Call ``initialize()`` on the "
                 "first frame before calling ``step()``."
             )
         self._frame_idx += 1
@@ -105,15 +116,21 @@ class Sam3VideoSegmenter:
 
     def segment(self, frame: np.ndarray) -> SegmentationResult:
         """
-        Stateless convenience alias — aliases ``initialize()`` for API
-        compatibility with the worker interface. Prefer ``initialize()``
-        followed by ``step()`` for live tracking.
+        **Do not call** — use :meth:`initialize` / :meth:`step` instead.
+
+        This raises ``TypeError`` because SAM3 video segmenters are
+        stateful and cannot be used through the stateless ``segment()``
+        interface.  The app loop should check ``is_stateful_video`` and
+        dispatch to ``initialize()`` / ``step()`` accordingly.
         """
-        return self.initialize(frame)
+        raise TypeError(
+            f"{type(self).__name__} is a stateful video segmenter and does not "
+            "support a stateless segment() API.  Call initialize() or step() instead."
+        )
 
     @property
     def session(self) -> Any | None:
-        """The underlying Sam3VideoInferenceSession, or None if not initialized."""
+        """The underlying ``Sam3VideoInferenceSession``, or ``None`` if not initialized."""
         return self._session
 
     # ------------------------------------------------------------------
@@ -135,7 +152,7 @@ class Sam3VideoSegmenter:
                 frame=inputs["pixel_values"][0],
                 reverse=False,
             )
-            # Session is updated in-place by the model; do NOT reassign from outputs.
+            # Session is updated **in-place** by the model; do NOT reassign.
 
         processed = self._processor.postprocess_outputs(
             self._session,
@@ -143,14 +160,12 @@ class Sam3VideoSegmenter:
             original_sizes=inputs.get("original_sizes", [[image.size[1], image.size[0]]]),
         )
 
-        # postprocess_outputs returns dict with keys: object_ids, scores, boxes, masks
-        # object_ids/scores/boxes are 1-D tensors, masks is a list of (H,W) tensors
         object_ids_raw = processed.get("object_ids", [])
         scores_raw = processed.get("scores", [])
         masks_raw = processed.get("masks", [])
         boxes_raw = processed.get("boxes", [])
 
-        # Normalize to python lists / numpy
+        # Normalise to Python lists.
         if hasattr(object_ids_raw, "cpu"):
             object_ids_list = object_ids_raw.cpu().tolist()
         else:
@@ -159,40 +174,55 @@ class Sam3VideoSegmenter:
             scores_list = scores_raw.cpu().tolist()
         else:
             scores_list = list(scores_raw) if scores_raw else []
+
+        n = len(object_ids_list) if object_ids_list else 0
+        if n == 0:
+            return SegmentationResult(segments=[])
+
+        # ---- Pre-filter top-K by score BEFORE CPU mask transfer ----
+        idx_by_score = sorted(range(n), key=lambda i: scores_list[i] if i < len(scores_list) else 0.0, reverse=True)
+        top_indices = set(idx_by_score[: self.max_masks])
+
+        # ---- Convert boxes lazily (only for top-K) ----
         if hasattr(boxes_raw, "cpu"):
             boxes_list = boxes_raw.cpu().tolist()
         else:
             boxes_list = list(boxes_raw) if boxes_raw else []
 
         segments: list[Segment] = []
-        n = len(object_ids_list) if object_ids_list else 0
-        for idx in range(n):
-            obj_id = object_ids_list[idx]
+        for idx in top_indices:
+            if idx >= len(masks_raw):
+                continue
+            obj_id = object_ids_list[idx] if idx < len(object_ids_list) else 0
             score = scores_list[idx] if idx < len(scores_list) else 1.0
-            mask_t = masks_raw[idx] if idx < len(masks_raw) else None
+            mask_t = masks_raw[idx]
             box = boxes_list[idx] if idx < len(boxes_list) else None
             if mask_t is None:
                 continue
+
             mask_np = self._to_mask(mask_t, frame.shape[:2])
             area = int(mask_np.sum() // 255)
             if area < self.min_area:
                 continue
-            label = self._obj_id_to_label(obj_id)
             bbox = self._bbox_from_mask_and_box(mask_np, box)
-            confidence = float(score) if isinstance(score, (int, float)) else 1.0
             segments.append(
                 Segment(
                     mask=mask_np,
                     bbox=bbox,
                     area=area,
-                    confidence=confidence,
-                    label=label,
+                    confidence=float(score) if isinstance(score, (int, float)) else 1.0,
+                    label=self._obj_id_to_label(obj_id),
                 )
             )
         segments.sort(key=lambda s: (s.confidence, s.area), reverse=True)
         return SegmentationResult(segments=segments)
 
-    def _obj_id_to_label(self, obj_id: int) -> str:
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _obj_id_to_label(obj_id: int) -> str:
         return f"obj_{obj_id}"
 
     @staticmethod
@@ -236,3 +266,12 @@ class Sam3VideoSegmenter:
                 raise RuntimeError("Requested ROCm, but torch.cuda.is_available() is false.")
             return "cuda"
         return device
+
+    def _resolve_dtype(self, dtype_str: str) -> torch.dtype | None:  # noqa: F821
+        if dtype_str == "auto":
+            return self._torch.float32
+        return {
+            "fp32": self._torch.float32,
+            "bf16": self._torch.bfloat16,
+            "fp16": self._torch.float16,
+        }.get(dtype_str, self._torch.float32)

@@ -16,8 +16,10 @@ def create_segmenter(
     sam_model: str | None,
     provider_names: list[str],
     torch_device: str = "auto",
+    torch_dtype: str = "auto",
     cache_text_embeds: bool = False,
     fallback_to_cpu: bool = False,
+    top_k: int = 3,
 ) -> Any:
     if name == "none":
         return None
@@ -31,7 +33,9 @@ def create_segmenter(
             model_path=sam_model or _repo_default_model_dir(repo_id),
             prompts=prompts,
             device=_resolve_torch_device(torch_device, provider_names),
+            torch_dtype=torch_dtype,
             min_area=min_area,
+            max_masks=top_k,
         )
 
     # sam3-image / sam3-lite-text-l → transformers image-style segmenters

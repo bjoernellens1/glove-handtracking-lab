@@ -29,6 +29,7 @@ class AsyncSegmentationWorker:
         sam_model: str | None,
         provider_names: list[str],
         torch_device: str,
+        torch_dtype: str = "auto",
         cache_text_embeds: bool,
         fallback_to_cpu: bool,
         top_k: int,
@@ -40,6 +41,7 @@ class AsyncSegmentationWorker:
         self.sam_model = sam_model
         self.provider_names = provider_names
         self.torch_device = torch_device
+        self.torch_dtype = torch_dtype
         self.cache_text_embeds = cache_text_embeds
         self.fallback_to_cpu = fallback_to_cpu
         self.top_k = top_k
@@ -105,8 +107,10 @@ class AsyncSegmentationWorker:
                 self.sam_model,
                 self.provider_names,
                 torch_device=self.torch_device,
+                torch_dtype=self.torch_dtype,
                 cache_text_embeds=self.cache_text_embeds,
                 fallback_to_cpu=self.fallback_to_cpu,
+                top_k=self.top_k,
             )
             log.info("segmenter ready: %s", self.segmenter_name)
         except Exception as exc:
@@ -117,7 +121,7 @@ class AsyncSegmentationWorker:
             return
         self._busy.clear()
 
-        is_video_tracker = getattr(segmenter, "name", None) == "sam3-video"
+        is_video_tracker = getattr(segmenter, "is_stateful_video", False)
         video_initialized = False
 
         while not self._stop.is_set():
