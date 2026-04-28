@@ -17,6 +17,7 @@ dependencies = [
   "huggingface-hub>=0.30",
   "safetensors>=0.4",
   "transformers>=5.0.0",
+  "kernels>=0.13",
   "rich>=13.7",
 ]
 
