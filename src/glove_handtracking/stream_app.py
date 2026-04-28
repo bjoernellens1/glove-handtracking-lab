@@ -158,6 +158,13 @@ def parse_args() -> argparse.Namespace:
         ],
         default="none",
     )
+    parser.add_argument(
+        "--segment-source",
+        choices=["process", "processed"],
+        default="processed",
+        help="Image source fed to the segmenter: 'process' (raw resized) or 'processed' (after hue/contrast/gamma)."
+        " Use 'process' for SAM text-prompt models, 'processed' for HSV mask-based segmentation.",
+    )
     parser.add_argument("--segment-prompts", default="blue glove", help="Comma-separated prompt text.")
     parser.add_argument("--sam3-model", default=None, help="Local SAM/SAM-lite/EfficientSAM3 model path.")
     parser.add_argument("--cache-text-embeds", action="store_true", help="Try prompt embedding cache.")
@@ -339,14 +346,15 @@ def main() -> None:
 
             seg_result = segment_worker.result_nowait()
             if seg_result is not None:
-                last_sam_error = seg_result.error
                 profiler.add("segment_infer", seg_result.infer_ms)
-                if seg_result.segmentation is not None:
+                if seg_result.segmentation is not None and seg_result.segmentation.segments:
                     active_segmentation = tracker.refresh(
                         pipeline_frame.processed_bgr,
                         _limit_segments(seg_result.segmentation, args.segment_top_k),
                     )
                     last_segment_result_frame = seg_result.frame_id
+                elif seg_result.error:
+                    last_sam_error = seg_result.error
 
             with profiler.stage("segment_submit_track"):
                 if _should_submit_segmentation(args, pipeline_frame.frame_id, segment_worker, active_segmentation):
@@ -416,6 +424,10 @@ def main() -> None:
                         stop_requested = True
                     elif key == ord(" "):
                         paused = not paused
+                        if paused:
+                            capture.pause()
+                        else:
+                            capture.resume()
 
             if args.timing_every > 0 and pipeline_frame.frame_id % args.timing_every == 0:
                 decode_stats = capture.stats()
@@ -496,7 +508,7 @@ def _resize_to(image: np.ndarray, width: int | None, height: int | None) -> np.n
 
 
 def _build_segmentation_job(frame: PipelineFrame, args: argparse.Namespace) -> SegmentationJob:
-    image = frame.processed_bgr
+    image = frame.process_bgr if args.segment_source == "process" else frame.processed_bgr
     source_h, source_w = image.shape[:2]
     seg_w = args.segment_width or source_w
     seg_h = args.segment_height or int(source_h * (seg_w / source_w))
@@ -545,6 +557,8 @@ def _parse_rect(value: str | None) -> tuple[int, int, int, int] | None:
     if not value:
         return None
     parts = [int(p.strip()) for p in value.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--segment-roi must be x,y,w,h (4 comma-separated integers)")
     return tuple(parts[:4])  # type: ignore[return-value]
 
 
@@ -552,6 +566,8 @@ def _parse_point(value: str | None) -> tuple[int, int] | None:
     if not value:
         return None
     parts = [int(p.strip()) for p in value.split(",")]
+    if len(parts) != 2:
+        raise ValueError("--segment-point must be x,y (2 comma-separated integers)")
     return (parts[0], parts[1])
 
 
@@ -581,16 +597,19 @@ def _bbox_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
     return (bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2)
 
 
+# ---------------------------------------------------------------------------
+# Segment selection, keypoints, visualization, web commands
+# ---------------------------------------------------------------------------
+
+
 def _select_segment(segmentation: SegmentationResult | None, args: argparse.Namespace) -> Segment | None:
     if not segmentation or not segmentation.segments:
         return None
     if args.segmenter == "none":
         return None
-    # Parse optional constraints
     roi = _parse_rect(args.segment_roi)
     point = _parse_point(args.segment_point)
     mode = args.segment_select
-    # Default to largest mode for legacy/stability
     candidates = list(segmentation.segments)
     if roi is not None:
         candidates = [s for s in candidates if _bbox_intersects(s.bbox, roi)]
@@ -607,7 +626,6 @@ def _select_segment(segmentation: SegmentationResult | None, args: argparse.Name
         return max(candidates, key=lambda s: (_bbox_center(s.bbox)[0], s.area)) if candidates else None
     if mode == "left-half":
         return max(candidates, key=lambda s: (-_bbox_center(s.bbox)[0], s.area)) if candidates else None
-    # default: largest by confidence * area
     return max(candidates, key=lambda s: s.confidence * max(1, s.area)) if candidates else None
 
 
@@ -656,6 +674,17 @@ def _visualize(
                 2,
                 cv2.LINE_AA,
             )
+    if segmentation is not None and not segmentation.segments:
+        cv2.putText(
+            view,
+            "SEGMENTATION EMPTY",
+            (30, 95),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
     if keypoint_result is not None:
         if roi_crop is not None and args.keypoints_input in {"raw-crop", "masked-crop"}:
             view = _draw_roi_landmarks(view, keypoint_result, roi_crop)
@@ -790,50 +819,8 @@ def _handle_opencv_keys(args: argparse.Namespace, paused: bool) -> bool:
     return paused
 
 
+# ---------------------------------------------------------------------------
+# Main guard — must be the very last line
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     main()
-
-
-# ---------------------------------------------------------------------------
-# Bounding-box helpers for segment selection (ported from app.py)
-# ---------------------------------------------------------------------------
-
-
-def _parse_rect(value: str | None) -> tuple[int, int, int, int] | None:
-    if not value:
-        return None
-    parts = [int(p.strip()) for p in value.split(",")]
-    return tuple(parts[:4])  # type: ignore[return-value]
-
-
-def _parse_point(value: str | None) -> tuple[int, int] | None:
-    if not value:
-        return None
-    parts = [int(p.strip()) for p in value.split(",")]
-    return (parts[0], parts[1])
-
-
-def _bbox_intersects(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
-    ax, ay, aw, ah = a
-    bx, by, bw, bh = b
-    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
-
-
-def _intersection_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
-    ax, ay, aw, ah = a
-    bx, by, bw, bh = b
-    x1 = max(ax, bx)
-    y1 = max(ay, by)
-    x2 = min(ax + aw, bx + bw)
-    y2 = min(ay + ah, by + bh)
-    return max(0, x2 - x1) * max(0, y2 - y1)
-
-
-def _center_distance(bbox: tuple[int, int, int, int], point: tuple[int, int]) -> float:
-    cx = bbox[0] + bbox[2] / 2
-    cy = bbox[1] + bbox[3] / 2
-    return (cx - point[0]) ** 2 + (cy - point[1]) ** 2
-
-
-def _bbox_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
-    return (bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2)

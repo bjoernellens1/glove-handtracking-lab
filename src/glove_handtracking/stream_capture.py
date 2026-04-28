@@ -40,6 +40,7 @@ class AsyncOpenCvCapture:
         self.realtime = (realtime or self.playback_rate != 1.0) and not benchmark_mode
         self.frames: LatestQueue[FramePacket] = LatestQueue(queue_size)
         self._stop = threading.Event()
+        self._paused = threading.Event()
         self._thread: threading.Thread | None = None
         self._capture: cv2.VideoCapture | None = None
         self._frame_id = 0
@@ -75,6 +76,15 @@ class AsyncOpenCvCapture:
         if self._capture is not None:
             self._capture.release()
 
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+        # Reset playback clock so resume doesn't jump ahead.
+        if hasattr(self, "_clock") and self._clock is not None:
+            self._clock.reset()
+
     @property
     def eof(self) -> bool:
         return self._eof
@@ -86,8 +96,12 @@ class AsyncOpenCvCapture:
         assert self._capture is not None
         fps = float(self._capture.get(cv2.CAP_PROP_FPS) or 0.0)
         frame_period_ms = 1000.0 / fps if fps > 0 else 1.0
-        clock = _PlaybackClock(self.playback_rate)
+        self._clock = _PlaybackClock(self.playback_rate)
+        clock = self._clock
         while not self._stop.is_set():
+            if self._paused.is_set():
+                self._stop.wait(0.01)
+                continue
             ok, image = self._capture.read()
             if not ok:
                 self._eof = True
@@ -125,6 +139,11 @@ class _PlaybackClock:
         self.rate = rate
         self._base_source_ms: float | None = None
         self._base_wall_s: float | None = None
+
+    def reset(self) -> None:
+        """Reset clock base so next wait() starts fresh (used on resume)."""
+        self._base_source_ms = None
+        self._base_wall_s = None
 
     def wait(self, source_timestamp_ms: float, stop_event: threading.Event) -> bool:
         now = monotonic()
