@@ -41,6 +41,14 @@ if [[ -d /mnt ]]; then
   COMMON_ARGS+=(-v /mnt:/mnt:ro)
 fi
 
+# Mount the video's parent directory explicitly (handles CephFS / NFS sub-mounts)
+if [[ -n "${VIDEO:-}" ]]; then
+  video_dir="$(dirname "$(readlink -f "$VIDEO")")"
+  if [[ -d "$video_dir" ]]; then
+    COMMON_ARGS+=(-v "${video_dir}:${video_dir}:ro")
+  fi
+fi
+
 if [[ -n "${WEB_PORT:-}" ]]; then
   COMMON_ARGS+=(-p "${WEB_PORT}:${WEB_PORT}")
 fi

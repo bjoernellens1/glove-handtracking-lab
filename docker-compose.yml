@@ -1,0 +1,58 @@
+services:
+  glove-handtracking:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: glove-handtracking-lab:latest
+    container_name: glove-handtracking
+    # ROCm device passthrough
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    ipc: host
+    security_opt:
+      - seccomp=unconfined
+    group_add:
+      - video
+      - render
+    environment:
+      # gfx1151 override (Strix Halo). Remove for other GPUs.
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-11.0.0}
+      - HSA_ENABLE_SDMA=0
+      - MIOPEN_FIND_MODE=1
+      - MIOPEN_FIND_ENFORCE=SEARCH
+      - TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
+      - GLOG_minloglevel=2
+      - TF_CPP_MIN_LOG_LEVEL=2
+      - ABSL_MIN_LOG_LEVEL=2
+      # Video source (override with your file)
+      - VIDEO=${VIDEO:-/mnt/video.mp4}
+      # Web UI
+      - WEB_PORT=${WEB_PORT:-8765}
+      # X11 forwarding (optional, for --display-mode opencv)
+      - DISPLAY=${DISPLAY:-}
+      - XAUTHORITY=${XAUTHORITY:-}
+    volumes:
+      # Mount video file(s)
+      - ${VIDEO_DIR:-/mnt/videos}:/mnt:ro
+      # X11 socket (optional)
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+    ports:
+      - "${WEB_PORT:-8765}:${WEB_PORT:-8765}"
+    command: >
+      bash -lc 'python -m glove_handtracking.stream_app
+        --source "$$VIDEO"
+        --model models/hand_landmarker.task
+        --config configs/blue_gloves.yaml
+        --segmenter sam3-video
+        --segment-prompts "gloves"
+        --torch-device rocm
+        --torch-dtype fp32
+        --segment-width 384
+        --segment-top-k 3
+        --keypoints-input raw-crop
+        --roi-expand 1.0
+        --roi-size 256
+        --display-mode web
+        --web-port $$WEB_PORT
+        --timing-every 30'
