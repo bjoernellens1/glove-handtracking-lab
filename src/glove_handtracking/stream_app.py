@@ -621,7 +621,7 @@ def _should_submit_segmentation(
 ) -> bool:
     if args.segmenter == "none" or worker.busy:
         return False
-    if args.segment_mode == "every-frame":
+    if args.force_segmentation or args.segment_mode == "every-frame":
         return True
     return current is None or frame_id % args.segment_refresh == 0
 

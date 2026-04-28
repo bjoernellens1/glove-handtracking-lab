@@ -227,6 +227,28 @@ models/hf/Simon7108528_EfficientSAM3/      # EfficientSAM3 weights
 
 ---
 
+## Docker (ROCm container with SAM3)
+
+Build and run in the ROCm 7.2 container (required for gfx1151 Strix Halo):
+
+```bash
+# Build
+docker compose build
+
+# Run with web UI (headless)
+VIDEO="path/to/video.mp4" VIDEO_DIR="$(dirname "$VIDEO")" \
+WEB_PORT=8765 docker compose up
+
+# Run with OpenCV GUI (requires X11 on host)
+VIDEO="path/to/video.mp4" VIDEO_DIR="$(dirname "$VIDEO")" \
+WEB_PORT=8765 DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+docker compose up
+```
+
+Open http://127.0.0.1:8765/ from the host.
+
+---
+
 ## Useful development commands
 
 ```bash
