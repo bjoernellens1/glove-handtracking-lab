@@ -143,28 +143,49 @@ class Sam3VideoSegmenter:
             original_sizes=inputs.get("original_sizes", [[image.size[1], image.size[0]]]),
         )
 
-        object_ids = processed.get("object_ids", [])
-        masks = processed.get("masks", [])
-        scores = processed.get("scores", [])
+        # postprocess_outputs returns dict with keys: object_ids, scores, boxes, masks
+        # object_ids/scores/boxes are 1-D tensors, masks is a list of (H,W) tensors
+        object_ids_raw = processed.get("object_ids", [])
+        scores_raw = processed.get("scores", [])
+        masks_raw = processed.get("masks", [])
+        boxes_raw = processed.get("boxes", [])
+
+        # Normalize to python lists / numpy
+        if hasattr(object_ids_raw, "cpu"):
+            object_ids_list = object_ids_raw.cpu().tolist()
+        else:
+            object_ids_list = list(object_ids_raw) if object_ids_raw else []
+        if hasattr(scores_raw, "cpu"):
+            scores_list = scores_raw.cpu().tolist()
+        else:
+            scores_list = list(scores_raw) if scores_raw else []
+        if hasattr(boxes_raw, "cpu"):
+            boxes_list = boxes_raw.cpu().tolist()
+        else:
+            boxes_list = list(boxes_raw) if boxes_raw else []
 
         segments: list[Segment] = []
-        for idx, obj_id in enumerate(object_ids):
-            mask = masks[idx] if idx < len(masks) else None
-            score = scores[idx] if idx < len(scores) else 1.0
-            if mask is None:
+        n = len(object_ids_list) if object_ids_list else 0
+        for idx in range(n):
+            obj_id = object_ids_list[idx]
+            score = scores_list[idx] if idx < len(scores_list) else 1.0
+            mask_t = masks_raw[idx] if idx < len(masks_raw) else None
+            box = boxes_list[idx] if idx < len(boxes_list) else None
+            if mask_t is None:
                 continue
-            mask_np = self._to_mask(mask, frame.shape[:2])
+            mask_np = self._to_mask(mask_t, frame.shape[:2])
             area = int(mask_np.sum() // 255)
             if area < self.min_area:
                 continue
             label = self._obj_id_to_label(obj_id)
-            bbox = self._bbox_from_mask(mask_np)
+            bbox = self._bbox_from_mask_and_box(mask_np, box)
+            confidence = float(score) if isinstance(score, (int, float)) else 1.0
             segments.append(
                 Segment(
                     mask=mask_np,
                     bbox=bbox,
                     area=area,
-                    confidence=float(score.detach().cpu()),
+                    confidence=confidence,
                     label=label,
                 )
             )
@@ -192,7 +213,14 @@ class Sam3VideoSegmenter:
         return mask_np
 
     @staticmethod
-    def _bbox_from_mask(mask: np.ndarray) -> tuple[int, int, int, int]:
+    def _bbox_from_mask_and_box(mask: np.ndarray, box: Any) -> tuple[int, int, int, int]:
+        if box is not None:
+            if hasattr(box, "detach"):
+                values = box.detach().cpu().numpy().astype(int).tolist()
+            else:
+                values = np.asarray(box).astype(int).tolist()
+            x1, y1, x2, y2 = values[:4]
+            return x1, y1, max(1, x2 - x1), max(1, y2 - y1)
         ys, xs = np.where(mask > 0)
         if len(xs) == 0 or len(ys) == 0:
             return 0, 0, 1, 1
