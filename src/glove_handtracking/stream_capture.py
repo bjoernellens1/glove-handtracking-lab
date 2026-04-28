@@ -35,8 +35,9 @@ class AsyncOpenCvCapture:
         self.source = int(source) if source.isdigit() else source
         self.drop_old = drop_old and not benchmark_mode
         self.benchmark_mode = benchmark_mode
-        self.realtime = realtime and not benchmark_mode
         self.playback_rate = max(0.01, playback_rate)
+        # Auto-enable realtime when a non-default playback rate is set.
+        self.realtime = (realtime or self.playback_rate != 1.0) and not benchmark_mode
         self.frames: LatestQueue[FramePacket] = LatestQueue(queue_size)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
