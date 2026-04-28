@@ -49,6 +49,11 @@ if [[ -n "${XAUTHORITY:-}" && -f "${XAUTHORITY}" ]]; then
   COMMON_ARGS+=(-v "${XAUTHORITY}:${XAUTHORITY}:ro")
 fi
 
+# Mount X11 socket for OpenCV display forwarding
+if [[ -n "${DISPLAY:-}" ]]; then
+  COMMON_ARGS+=(-v /tmp/.X11-unix:/tmp/.X11-unix:ro)
+fi
+
 if [[ -t 0 && -t 1 ]]; then
   COMMON_ARGS+=(-it)
 fi

@@ -7,7 +7,7 @@ apt-get install -y -qq build-essential libstdc++-13-dev libgl1 libglib2.0-0 libg
 python -m pip install -q -e . --no-deps
 python -m pip install -q \
   mediapipe \
-  opencv-python-headless \
+  opencv-python \
   numpy \
   pyyaml \
   pillow \
@@ -22,5 +22,6 @@ python -m pip install -q \
   einops \
   hydra-core \
   yacs \
-  pycocotools
+  pycocotools \
+  kernels
 python -m pip install -q -e external/efficientsam3 --no-deps
