@@ -135,7 +135,7 @@ class Sam3VideoSegmenter:
                 frame=inputs["pixel_values"][0],
                 reverse=False,
             )
-            self._session = outputs.inference_session
+            # Session is updated in-place by the model; do NOT reassign from outputs.
 
         processed = self._processor.postprocess_outputs(
             self._session,
