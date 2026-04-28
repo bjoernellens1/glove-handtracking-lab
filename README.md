@@ -2,45 +2,9 @@
 
 Diagnostic and tuning repo for custom hand-tracking applications, especially glove-based workflows where lighting, color, contrast, blur, and occlusion determine whether tracking succeeds.
 
-The first milestone is intentionally practical:
+**Primary entry point:** `stream_app.py` (async pipeline with SAM3-video support, ROCm-ready)
 
-- webcam or video input
-- live OpenCV sliders for preprocessing
-- MediaPipe Hand Landmarker on both raw and processed frames
-- side-by-side raw/processed visualization
-- YAML profile loading and saving
-- failure-frame recording with parameter state and diagnostics
-
-## Backend Direction
-
-The repo keeps MediaPipe as the CPU baseline, but the runtime is moving toward backend-oriented components:
-
-```text
-video decode
--> GPU/CPU preprocessing backend
--> hand detector backend
--> landmark backend
--> temporal smoothing / tracking
--> visualization + logging
-```
-
-Current backend status:
-
-- `--preprocess-backend opencv-cpu`: default, stable baseline
-- `--preprocess-backend opencv-opencl`: OpenCV Transparent API / UMat for supported operations
-- `--backend mediapipe`: current landmark baseline
-- `--detector-backend onnx`: scaffolded, not implemented yet
-
-Planned inference path:
-
-- `CPUExecutionProvider`: fallback everywhere
-- `OpenVINOExecutionProvider`: Intel CPU/iGPU/NPU path
-- `DmlExecutionProvider`: Windows GPU path
-- `MIGraphXExecutionProvider`: AMD ROCm path
-- `CUDAExecutionProvider`: NVIDIA path
-- `CoreMLExecutionProvider`: macOS path
-
-The near-term goal is not to make MediaPipe GPU-vendor-agnostic. The cleaner path is `detector -> MediaPipe landmarks on cropped ROI` first, then optional ONNX keypoint models later.
+**Legacy entry point:** `app.py` (synchronous debug app — use for simple tuning, not for SAM/ROCm workloads)
 
 ## Setup
 
@@ -53,11 +17,47 @@ The model is downloaded to `models/hand_landmarker.task`.
 
 ## Run
 
-Webcam:
+### Primary pipeline (stream_app.py)
+
+Streaming pipeline with async decode, background SAM3 segmentation, and web UI:
+
+```bash
+uv run python -m glove_handtracking.stream_app \
+  --source "$VIDEO" \
+  --model models/hand_landmarker.task \
+  --config configs/blue_gloves.yaml \
+  --segmenter sam3-video \
+  --segment-prompts "blue glove" \
+  --torch-device rocm \
+  --torch-dtype bf16 \
+  --segment-width 384 \
+  --segment-top-k 2 \
+  --keypoints-input raw-crop \
+  --roi-expand 1.0 \
+  --roi-size 384 \
+  --display-mode web \
+  --web-port 8765 \
+  --timing-every 30
+```
+
+Open the web UI at `http://127.0.0.1:8765/`.
+
+### Legacy debug app (app.py)
+
+Synchronous OpenCV GUI with live trackbars — good for tuning preprocessing parameters but **blocks during SAM inference**:
 
 ```bash
 uv run python -m glove_handtracking.app \
-  --source 0 \
+  --source "$VIDEO" \
+  --model models/hand_landmarker.task \
+  --config configs/blue_gloves.yaml \
+  --processed-only \
+  --segmenter hsv-glove \
+  --keypoints-input raw-crop \
+  --roi-expand 1.0 \
+  --roi-size 384 \
+  --display-width 1400
+```
   --model models/hand_landmarker.task \
   --config configs/default.yaml \
   --save-session data/sessions/blue_glove_test_01

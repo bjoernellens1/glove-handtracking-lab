@@ -220,6 +220,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    print(
+        "WARNING: app.py is the legacy synchronous diagnostic app.\n"
+        "  For SAM3 / SAM3-video / production pipelines use:\n"
+        f"    uv run python -m glove_handtracking.stream_app --source {args.source} "
+        f"--segmenter {args.segmenter} ...\n"
+    )
     if args.detector_backend != "none":
         raise NotImplementedError(
             "--detector-backend onnx is scaffolded but not implemented yet. "

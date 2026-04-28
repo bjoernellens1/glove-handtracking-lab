@@ -11,4 +11,4 @@ if [[ -n "${SAVE_SESSION:-}" ]]; then
   args+=(--save-session "$SAVE_SESSION")
 fi
 
-uv run python -m glove_handtracking.app "${args[@]}"
+uv run python -m glove_handtracking.stream_app "${args[@]}" --display-mode web

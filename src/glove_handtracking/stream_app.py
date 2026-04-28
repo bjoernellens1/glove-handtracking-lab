@@ -170,13 +170,29 @@ def parse_args() -> argparse.Namespace:
         default="keyframe-track",
         help="Sparse keyframe segmentation plus tracking, or forced per-frame segmentation.",
     )
+    parser.add_argument(
+        "--segment-select",
+        choices=["largest", "largest-in-roi", "nearest-point", "lower-half", "right-half", "left-half"],
+        default="largest",
+        help="How to select one segment from all detected segments.",
+    )
+    parser.add_argument(
+        "--segment-roi",
+        default=None,
+        help="Prefer segments intersecting this ROI: x,y,w,h in process-frame coords.",
+    )
+    parser.add_argument(
+        "--segment-point",
+        default=None,
+        help="Prefer segment nearest this point: x,y in process-frame coords.",
+    )
     parser.add_argument("--segment-width", type=int, default=384, help="Fixed segmenter input width.")
     parser.add_argument("--segment-height", type=int, default=None, help="Fixed segmenter input height.")
     parser.add_argument("--roi-expand", type=float, default=0.45)
     parser.add_argument("--roi-size", type=int, default=256)
     parser.add_argument(
         "--keypoints-input",
-        choices=["processed-frame", "raw-crop", "masked-crop"],
+        choices=["full-frame", "processed-frame", "raw-crop", "masked-crop"],
         default="masked-crop",
     )
     parser.add_argument("--roi-background", choices=["black", "white", "dim", "keep"], default="black")
@@ -329,7 +345,7 @@ def main() -> None:
                         active_segmentation = _limit_segments(tracked, args.segment_top_k)
 
             with profiler.stage("roi_keypoints"):
-                selected = _select_segment(active_segmentation)
+                selected = _select_segment(active_segmentation, args)
                 # ROI is extracted from the fully preprocessed frame (hue shift,
                 # contrast, gamma) because MediaPipe detects best on skin-like
                 # recolored glove pixels.
@@ -504,10 +520,34 @@ def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> Segm
     return SegmentationResult(segments)
 
 
-def _select_segment(segmentation: SegmentationResult | None) -> Segment | None:
+def _select_segment(segmentation: SegmentationResult | None, args: argparse.Namespace) -> Segment | None:
     if not segmentation or not segmentation.segments:
         return None
-    return max(segmentation.segments, key=lambda item: item.confidence * max(1, item.area))
+    if args.segmenter == "none":
+        return None
+    # Parse optional constraints
+    roi = _parse_rect(args.segment_roi)
+    point = _parse_point(args.segment_point)
+    mode = args.segment_select
+    # Default to largest mode for legacy/stability
+    candidates = list(segmentation.segments)
+    if roi is not None:
+        candidates = [s for s in candidates if _bbox_intersects(s.bbox, roi)]
+        if not candidates:
+            candidates = list(segmentation.segments)
+    if mode == "largest-in-roi" and roi is not None:
+        return max(candidates, key=lambda s: _intersection_area(s.bbox, roi)) if candidates else None
+    if mode == "nearest-point" or point is not None:
+        target = point or (segmentation.segments[0].bbox[0] + 100, segmentation.segments[0].bbox[1] + 100)
+        return min(candidates, key=lambda s: _center_distance(s.bbox, target)) if candidates else None
+    if mode == "lower-half":
+        return max(candidates, key=lambda s: (_bbox_center(s.bbox)[1], s.area)) if candidates else None
+    if mode == "right-half":
+        return max(candidates, key=lambda s: (_bbox_center(s.bbox)[0], s.area)) if candidates else None
+    if mode == "left-half":
+        return max(candidates, key=lambda s: (-_bbox_center(s.bbox)[0], s.area)) if candidates else None
+    # default: largest by confidence * area
+    return max(candidates, key=lambda s: s.confidence * max(1, s.area)) if candidates else None
 
 
 def _run_keypoints(
@@ -689,3 +729,48 @@ def _handle_opencv_keys(args: argparse.Namespace, paused: bool) -> bool:
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------------------------------------------------------------------
+# Bounding-box helpers for segment selection (ported from app.py)
+# ---------------------------------------------------------------------------
+
+
+def _parse_rect(value: str | None) -> tuple[int, int, int, int] | None:
+    if not value:
+        return None
+    parts = [int(p.strip()) for p in value.split(",")]
+    return tuple(parts[:4])  # type: ignore[return-value]
+
+
+def _parse_point(value: str | None) -> tuple[int, int] | None:
+    if not value:
+        return None
+    parts = [int(p.strip()) for p in value.split(",")]
+    return (parts[0], parts[1])
+
+
+def _bbox_intersects(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+def _intersection_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1 = max(ax, bx)
+    y1 = max(ay, by)
+    x2 = min(ax + aw, bx + bw)
+    y2 = min(ay + ah, by + bh)
+    return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+def _center_distance(bbox: tuple[int, int, int, int], point: tuple[int, int]) -> float:
+    cx = bbox[0] + bbox[2] / 2
+    cy = bbox[1] + bbox[3] / 2
+    return (cx - point[0]) ** 2 + (cy - point[1]) ** 2
+
+
+def _bbox_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
+    return (bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2)
