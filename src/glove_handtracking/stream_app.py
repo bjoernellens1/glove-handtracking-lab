@@ -330,13 +330,12 @@ def main() -> None:
 
             with profiler.stage("roi_keypoints"):
                 selected = _select_segment(active_segmentation)
-                # Extract ROI from the resized-only frame (not the fully preprocessed
-                # frame) so MediaPipe receives a natural-looking crop rather than one
-                # with global HSV / contrast / gamma baked in.
-                roi_source = pipeline_frame.process_bgr if args.segmenter not in ("none",) else pipeline_frame.processed_bgr
+                # ROI is extracted from the fully preprocessed frame (hue shift,
+                # contrast, gamma) because MediaPipe detects best on skin-like
+                # recolored glove pixels.
                 roi_crop = (
                     extract_roi(
-                        roi_source,
+                        pipeline_frame.processed_bgr,
                         selected,
                         args.roi_expand,
                         args.roi_size,
