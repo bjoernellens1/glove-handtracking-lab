@@ -136,9 +136,16 @@ class AsyncSegmentationWorker:
                     # First call = initialize; subsequent calls = step.
                     if not video_initialized:
                         segmentation = segmenter.initialize(job.image_bgr)
-                        video_initialized = True
+                        # Only consider initialized if we actually got objects.
+                        # An empty result means the frame had no visible glove;
+                        # the next keyframe should retry initialize().
+                        video_initialized = bool(segmentation and segmentation.segments)
                     else:
                         segmentation = segmenter.step(job.image_bgr)
+                        # If step() loses tracking, reset so next keyframe
+                        # re-initializes from scratch.
+                        if segmentation is None or not segmentation.segments:
+                            video_initialized = False
                 else:
                     segmentation = segmenter.segment(job.image_bgr) if segmenter else None
                 segmentation = _limit_segments(_scale_segmentation(segmentation, job), self.top_k)
