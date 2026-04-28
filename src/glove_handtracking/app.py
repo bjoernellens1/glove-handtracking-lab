@@ -96,6 +96,17 @@ def parse_args() -> argparse.Namespace:
         help="PyTorch device for SAM-family segmenters.",
     )
     parser.add_argument(
+        "--torch-dtype",
+        choices=["auto", "fp32", "bf16", "fp16"],
+        default="auto",
+        help="PyTorch dtype for SAM-family segmenters.",
+    )
+    parser.add_argument(
+        "--gpu-sync-timing",
+        action="store_true",
+        help="Synchronize GPU around segmentation for accurate timing. Slower/stuttery.",
+    )
+    parser.add_argument(
         "--segmenter",
         choices=[
             "none",
@@ -243,10 +254,13 @@ def main() -> None:
         sam_model=args.sam3_model,
         provider_names=args.onnx_provider,
         torch_device=args.torch_device,
+        torch_dtype=args.torch_dtype,
         cache_text_embeds=args.cache_text_embeds,
         fallback_to_cpu=args.sam_fallback_to_cpu,
+        top_k=args.segment_top_k,
     )
-    segment_tracker = TemporalMaskTracker() if not args.no_segment_tracking else None
+    uses_stateful_video = getattr(segmenter, "is_stateful_video", False) if segmenter else False
+    segment_tracker = None if args.no_segment_tracking or uses_stateful_video else TemporalMaskTracker()
     web_server = None
     web_control = None
     if args.web_port > 0:
@@ -539,16 +553,34 @@ def _segment_or_track(segmenter_name, segmenter, tracker, early_mask, image, fra
         args.segment_width,
         args.segment_height,
     )
-    refresh_every = max(1, int(args.segment_refresh))
-    should_refresh = frame_id % refresh_every == 0 or tracker is None
-    if should_refresh:
+
+    is_stateful = getattr(segmenter, "is_stateful_video", False) if segmenter else False
+
+    # Stateful video segmenters own temporal tracking internally.
+    if is_stateful:
         with timings.measure("segment_ms"):
-            _sync_torch_cuda()
+            _maybe_sync_torch_cuda(args)
             segmentation = _limit_segmentation(
                 _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args),
                 args.segment_top_k,
             )
-            _sync_torch_cuda()
+            _maybe_sync_torch_cuda(args)
+        return _scale_segmentation(segmentation, image.shape[:2], scale_x, scale_y), (
+            segment_image,
+            segmentation,
+        )
+
+    # Image-style path below (stateless segmenter + optical flow track).
+    refresh_every = max(1, int(args.segment_refresh))
+    should_refresh = frame_id % refresh_every == 0 or tracker is None
+    if should_refresh:
+        with timings.measure("segment_ms"):
+            _maybe_sync_torch_cuda(args)
+            segmentation = _limit_segmentation(
+                _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args),
+                args.segment_top_k,
+            )
+            _maybe_sync_torch_cuda(args)
         return _scale_segmentation(segmentation, image.shape[:2], scale_x, scale_y), (
             segment_image,
             segmentation,
@@ -558,12 +590,12 @@ def _segment_or_track(segmenter_name, segmenter, tracker, early_mask, image, fra
     if tracked and tracked.segments:
         return _scale_segmentation(_limit_segmentation(tracked, args.segment_top_k), image.shape[:2], scale_x, scale_y), None
     with timings.measure("segment_ms"):
-        _sync_torch_cuda()
+        _maybe_sync_torch_cuda(args)
         segmentation = _limit_segmentation(
             _segment_frame(segmenter_name, segmenter, segment_mask, segment_image, args),
             args.segment_top_k,
         )
-        _sync_torch_cuda()
+        _maybe_sync_torch_cuda(args)
     return _scale_segmentation(segmentation, image.shape[:2], scale_x, scale_y), (
         segment_image,
         segmentation,
@@ -573,7 +605,14 @@ def _segment_or_track(segmenter_name, segmenter, tracker, early_mask, image, fra
 def _segment_frame(segmenter_name, segmenter, early_mask, image, args):
     if segmenter_name == "hsv-glove" and early_mask is not None:
         return SegmentationResult(segments=segments_from_mask(early_mask, args.segment_min_area))
-    return segmenter.segment(image) if segmenter else None
+    if segmenter is None:
+        return None
+    # Stateful video tracker: use initialize()/step() instead of stateless segment()
+    if getattr(segmenter, "is_stateful_video", False):
+        if segmenter.session is None:
+            return segmenter.initialize(image)
+        return segmenter.step(image)
+    return segmenter.segment(image)
 
 
 def _resize_for_segmentation(image, mask, target_width, target_height):
@@ -731,8 +770,10 @@ def _resolve_segment_refresh(segmenter_name: str, requested: int | None) -> int:
     defaults = {
         "none": 1,
         "hsv-glove": 1,
-        "sam3": 90,
+        "sam3": 1,
+        "sam3-video": 1,
         "sam3-lite-text-l": 60,
+        "sam3-image": 60,
         "efficientsam3": 60,
     }
     return defaults.get(segmenter_name, 1)
@@ -742,6 +783,12 @@ def _limit_segmentation(segmentation, top_k: int):
     if segmentation is None or top_k <= 0:
         return segmentation
     return SegmentationResult(segments=segmentation.segments[:top_k])
+
+
+def _maybe_sync_torch_cuda(args) -> None:
+    if not args.gpu_sync_timing:
+        return
+    _sync_torch_cuda()
 
 
 def _sync_torch_cuda() -> None:
