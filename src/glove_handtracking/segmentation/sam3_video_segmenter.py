@@ -70,7 +70,7 @@ class Sam3VideoSegmenter:
         self._frame_idx = 0
         self._session = self._processor.init_video_session(
             inference_device=self._device,
-            dtype=self._torch.bfloat16,
+            dtype=self._torch.float32,
         )
         for prompt in (prompts or self.prompts):
             self._session = self._processor.add_text_prompt(
