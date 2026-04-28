@@ -330,6 +330,7 @@ def main() -> None:
     fps = FpsMeter()
     profiler = StageProfiler()
     paused = False
+    prev_paused = False
     stop_requested = False
     last_pipeline_frame: PipelineFrame | None = None
     last_visual: np.ndarray | None = None
@@ -364,6 +365,16 @@ def main() -> None:
                 )
                 if web_step != 0:
                     step_request = web_step
+
+            # ── Centralised pause/resume ───────────────────────────────────
+            # Detect pause-state transition and sync the capture decoder.
+            # This covers ALL pause paths: web commands, keyboard, step mode.
+            if paused != prev_paused:
+                if paused:
+                    capture.pause()
+                else:
+                    capture.resume()
+                prev_paused = paused
 
             # ── Frame acquisition ──────────────────────────────────────────
             # Three modes: play, paused-idle, paused+step
@@ -519,17 +530,11 @@ def main() -> None:
                         stop_requested = True
                     elif key == ord(" "):
                         paused = not paused
-                        if paused:
-                            capture.pause()
-                        else:
-                            capture.resume()
                     elif key == 81:  # left arrow
                         paused = True
-                        capture.pause()
                         step_request = -1
                     elif key == 83:  # right arrow
                         paused = True
-                        capture.pause()
                         step_request = 1
 
             if args.timing_every > 0 and pipeline_frame.frame_id % args.timing_every == 0:
