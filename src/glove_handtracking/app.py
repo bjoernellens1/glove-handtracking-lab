@@ -107,6 +107,12 @@ def parse_args() -> argparse.Namespace:
         help="Synchronize GPU around segmentation for accurate timing. Slower/stuttery.",
     )
     parser.add_argument(
+        "--torch-compile",
+        choices=["none", "default", "reduce-overhead"],
+        default="none",
+        help="Torch compile mode for SAM-family segmenters; reserved for fixed-shape backends.",
+    )
+    parser.add_argument(
         "--segmenter",
         choices=[
             "none",
