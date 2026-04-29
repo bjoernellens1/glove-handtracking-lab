@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
+
+log = logging.getLogger(__name__)
 
 
 def configure_runtime_environment() -> None:
@@ -23,15 +26,23 @@ def configure_runtime_environment() -> None:
     # Reduce TensorFlow Lite / MediaPipe native log noise where respected.
     os.environ.setdefault("GLOG_minloglevel", "2")
     os.environ.setdefault("GLOG_v", "-1")
-    # Disable MediaPipe GPU backend by default — it uses OpenCL which
-    # conflicts with HIP/PyTorch on ROCm systems.
-    os.environ.setdefault("MEDIAPIPE_DISABLE_GPU", "1")
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     os.environ.setdefault("ABSL_MIN_LOG_LEVEL", "2")
 
-    # ROCm/HIP stability tuning.
-    os.environ.setdefault("HSA_ENABLE_SDMA", "0")
-    os.environ.setdefault("MIOPEN_FIND_MODE", "1")
-    os.environ.setdefault("MIOPEN_FIND_ENFORCE", "SEARCH")
+    # ── Stability-critical overrides ─────────────────────────────────────
+    # These are force-set (not setdefault) because old defaults or user
+    # environments may contain values that cause HSA/ROCm crashes.
+    _force_env("MEDIAPIPE_DISABLE_GPU", "1")
+    _force_env("HSA_ENABLE_SDMA", "0")
+    _force_env("MIOPEN_FIND_MODE", "1")
+    _force_env("MIOPEN_FIND_ENFORCE", "SEARCH")
     os.environ.setdefault("MIOPEN_ENABLE_LOGGING", "0")
     os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+
+
+def _force_env(key: str, value: str) -> None:
+    """Set ``key=value`` unconditionally, logging if we override an existing value."""
+    old = os.environ.get(key)
+    if old is not None and old != value:
+        log.warning("Overriding %s from %r to %r for ROCm stability", key, old, value)
+    os.environ[key] = value

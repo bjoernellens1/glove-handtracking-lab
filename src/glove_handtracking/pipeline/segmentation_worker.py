@@ -8,6 +8,7 @@ from time import perf_counter
 from typing import Any
 
 import cv2
+import numpy as np
 
 from glove_handtracking.segmentation import create_segmenter
 from glove_handtracking.segmentation.models import Segment, SegmentationResult
@@ -250,31 +251,52 @@ def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> Segm
 
 
 def _remap_segmentation(segmentation: SegmentationResult | None, job: SegmentationJob) -> SegmentationResult | None:
-    """Remap segmentation results from ROI/local coordinates to full-frame coordinates.
+    """Remap segmentation results from segmenter input coordinates to full-frame coordinates.
 
-    Handles both:
+    Handles:
     - Scale remapping (when image was resized before segmentation)
     - Offset remapping (when a cropped ROI was segmented)
+    - ROI canvas placement (when ROI feeding is active, masks are resized to
+      crop size then placed in a full-frame canvas at the offset)
     """
     if segmentation is None:
         return None
 
     needs_scale = abs(job.scale_x - 1.0) > 1e-9 or abs(job.scale_y - 1.0) > 1e-9
     needs_offset = job.roi_offset_x != 0 or job.roi_offset_y != 0
+    needs_roi_placement = job.roi_output_shape is not None
 
-    if not needs_scale and not needs_offset:
+    if not needs_scale and not needs_offset and not needs_roi_placement:
         return segmentation
 
     output_h, output_w = job.output_shape
     scaled: list[Segment] = []
     for segment in segmentation.segments:
-        # Remap mask to full-frame size
-        if needs_scale:
-            mask = cv2.resize(segment.mask, (output_w, output_h), interpolation=cv2.INTER_NEAREST)
-        else:
-            mask = segment.mask
+        mask = segment.mask
 
-        # Remap bbox: first apply scale, then offset
+        if needs_roi_placement:
+            # ROI feeding: resize mask to crop size, then place in full-frame canvas.
+            roi_h, roi_w = job.roi_output_shape
+            if needs_scale:
+                mask = cv2.resize(mask, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
+            full_mask = np.zeros((output_h, output_w), dtype=np.uint8)
+            y1 = job.roi_offset_y
+            x1 = job.roi_offset_x
+            h, w = mask.shape[:2]
+            # Clip to canvas bounds to avoid overflow.
+            y2 = min(y1 + h, output_h)
+            x2 = min(x1 + w, output_w)
+            h_clip = y2 - y1
+            w_clip = x2 - x1
+            if h_clip > 0 and w_clip > 0:
+                full_mask[y1:y2, x1:x2] = mask[:h_clip, :w_clip]
+            mask = full_mask
+        else:
+            # No ROI feeding: resize mask directly to full-frame size.
+            if needs_scale:
+                mask = cv2.resize(mask, (output_w, output_h), interpolation=cv2.INTER_NEAREST)
+
+        # Remap bbox: first apply scale (segmenter -> crop or full-frame), then offset.
         x, y, w, h = segment.bbox
         if needs_scale:
             x = int(round(x * job.scale_x))

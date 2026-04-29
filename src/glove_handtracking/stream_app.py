@@ -418,13 +418,14 @@ def main() -> None:
                         segmentation = _step_segmentation_hsv(pipeline_frame, args, pipeline_config)
                     elif segment_worker.segmenter_name != "none":
                         blocking_result = segment_worker.run_blocking(
-                            _build_segmentation_job(pipeline_frame, args)
+                            _build_segmentation_job(pipeline_frame, args, active_segmentation)
                         )
                         segmentation = blocking_result.segmentation if blocking_result else None
                     else:
                         segmentation = None
                     if segmentation is not None:
                         active_segmentation = tracker.refresh(pipeline_frame.processed_bgr, segmentation)
+                        tracking_lost_frames = 0
                 else:
                     log.warning("frame %s not in buffer (buffer size %s)", target_id, len(frame_buffer._frames))
                     step_request = 0
@@ -466,6 +467,7 @@ def main() -> None:
                             _limit_segments(seg_result.segmentation, args.segment_top_k),
                         )
                         last_segment_result_frame = seg_result.frame_id
+                        tracking_lost_frames = 0
                     elif seg_result.error:
                         last_sam_error = seg_result.error
 
@@ -658,23 +660,31 @@ def _build_segmentation_job(
     mask) exists, the frame is cropped to the segment's expanded bounding box
     before being sent to the segmenter.  The resulting masks are remapped back
     to full-frame coordinates in the worker via ``roi_offset_*``.
+
+    Scale factors:
+    - ROI feeding active: scale = crop / segmenter_input (masks/bboxes are
+      first mapped from segmenter coords to crop coords, then offset)
+    - No ROI feeding: scale = full_frame / segmenter_input (existing behavior)
     """
     image = frame.process_bgr if args.segment_source == "process" else frame.processed_bgr
     source_h, source_w = image.shape[:2]
 
     roi_offset_x = 0
     roi_offset_y = 0
+    roi_output_shape = None
     crop_image = image
 
-    # ROI-based SAM feeding: crop frame to expanded segment bbox
-    if args.roi_sam_feeding and active_segmentation is not None and active_segmentation.segments:
-        # Use the highest-confidence segment for cropping
-        best_seg = max(
-            active_segmentation.segments,
-            key=lambda s: s.confidence * max(1, s.area),
-        )
+    # ROI-based SAM feeding: crop frame to expanded segment bbox.
+    # Skip if all segments are stale (negative confidence = tracking lost).
+    fresh_segments = [
+        s for s in (active_segmentation.segments if active_segmentation else [])
+        if s.confidence >= 0
+    ]
+    if args.roi_sam_feeding and fresh_segments:
+        # Use the highest-confidence fresh segment for cropping.
+        best_seg = max(fresh_segments, key=lambda s: s.confidence * max(1, s.area))
         bx, by, bw, bh = best_seg.bbox
-        # Expand the crop region
+        # Expand the crop region.
         expand = max(1.0, args.roi_sam_expand)
         pad_x = int(bw * (expand - 1.0) / 2)
         pad_y = int(bh * (expand - 1.0) / 2)
@@ -682,12 +692,13 @@ def _build_segmentation_job(
         cy1 = max(0, by - pad_y)
         cx2 = min(source_w, bx + bw + pad_x)
         cy2 = min(source_h, by + bh + pad_y)
-        # Ensure minimum crop size
+        # Ensure minimum crop size.
         crop_w = max(64, cx2 - cx1)
         crop_h = max(64, cy2 - cy1)
         crop_image = image[cy1 : cy1 + crop_h, cx1 : cx1 + crop_w]
         roi_offset_x = cx1
         roi_offset_y = cy1
+        roi_output_shape = (crop_h, crop_w)
 
     seg_w = args.segment_width or crop_image.shape[1]
     seg_h = args.segment_height or int(crop_image.shape[0] * (seg_w / max(1, crop_image.shape[1])))
@@ -696,17 +707,25 @@ def _build_segmentation_job(
     else:
         segment_image = crop_image
 
-    # When ROI feeding is active, output_shape must be the full-frame size
-    # so that remapping works correctly.
+    if roi_output_shape is not None:
+        # ROI feeding: scale from segmenter coords -> crop coords.
+        scale_x = crop_image.shape[1] / max(1, segment_image.shape[1])
+        scale_y = crop_image.shape[0] / max(1, segment_image.shape[0])
+    else:
+        # Full frame: scale from segmenter coords -> full-frame coords.
+        scale_x = source_w / max(1, segment_image.shape[1])
+        scale_y = source_h / max(1, segment_image.shape[0])
+
     return SegmentationJob(
         frame_id=frame.frame_id,
         timestamp_ms=frame.timestamp_ms,
         image_bgr=segment_image,
         output_shape=(source_h, source_w),
-        scale_x=source_w / max(1, segment_image.shape[1]),
-        scale_y=source_h / max(1, segment_image.shape[0]),
+        scale_x=scale_x,
+        scale_y=scale_y,
         roi_offset_x=roi_offset_x,
         roi_offset_y=roi_offset_y,
+        roi_output_shape=roi_output_shape,
     )
 
 

@@ -32,6 +32,9 @@ class SegmentationJob:
     # using roi_offset_x / roi_offset_y.
     roi_offset_x: int = 0
     roi_offset_y: int = 0
+    # When ROI feeding is active, masks are first resized to roi_output_shape
+    # (crop dimensions), then placed in a full-frame canvas at the offset.
+    roi_output_shape: tuple[int, int] | None = None
 
 
 @dataclass

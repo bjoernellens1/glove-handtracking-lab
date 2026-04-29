@@ -172,10 +172,10 @@ class Sam3VideoSegmenter:
             # Session is updated **in-place** by the model; do NOT reassign.
 
         # Synchronize GPU before touching output tensors on CPU.
-        # On ROCm this is critical to avoid HSA race conditions during the
+        # This is critical on ROCm to avoid HSA race conditions during the
         # implicit sync triggered by .cpu() / .tolist() / .numpy() calls.
-        if self._is_rocm:
-            self._torch.cuda.synchronize(self._device)
+        # On CUDA it is also correct and cheap when the device is idle.
+        self._torch.cuda.synchronize(self._device)
 
         processed = self._processor.postprocess_outputs(
             self._session,
@@ -203,8 +203,6 @@ class Sam3VideoSegmenter:
 
         n = len(object_ids_list) if object_ids_list else 0
         if n == 0:
-            if self._is_rocm and self._frame_idx % self.gc_interval == 0:
-                self._torch.cuda.empty_cache()
             return SegmentationResult(segments=[])
 
         idx_by_score = sorted(
