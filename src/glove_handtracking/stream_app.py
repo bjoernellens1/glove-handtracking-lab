@@ -32,6 +32,7 @@ from glove_handtracking.runtime.device import (
     torch_runtime_info,
 )
 from glove_handtracking.segmentation import SegmentationResult
+from glove_handtracking.segmentation.belt_motion import BeltMotion, BeltMotionEstimator, BeltRoiAutoEstimator
 from glove_handtracking.runtime.logging import configure_logging, startup_panel, timing_table
 from glove_handtracking.runtime.profiling import StageProfiler
 from glove_handtracking.runtime.queues import LatestQueue
@@ -252,6 +253,16 @@ def parse_args() -> argparse.Namespace:
         "When set, median flow inside this ROI is subtracted from hand flow, preventing drift "
         "when the belt itself is moving.",
     )
+    parser.add_argument("--belt-pixels-per-meter", type=float, default=100.0, help="Calibration: how many pixels equal 1 meter in the scene.")
+    parser.add_argument("--belt-ema-alpha", type=float, default=0.85, help="EMA smoothing factor for belt speed (0=very smooth, 1=no smoothing).")
+    parser.add_argument("--belt-min-points", type=int, default=10, help="Minimum tracked points in belt ROI for valid measurement.")
+    parser.add_argument("--belt-max-std", type=float, default=5.0, help="Max flow standard deviation in belt ROI (px).")
+    parser.add_argument(
+        "--belt-auto-roi",
+        action="store_true",
+        help="Auto-estimate the belt ROI from dominant motion during the first N frames. "
+        "Ignores hand masks if available. Mutually exclusive with --belt-roi.",
+    )
     parser.add_argument(
         "--keypoints-input",
         choices=["full-frame", "processed-frame", "raw-crop", "masked-crop"],
@@ -373,6 +384,25 @@ def main() -> None:
     capture.start()
     segment_worker.start()
 
+    # Belt speed estimation (conveyor belt optical flow).
+    capture_fps = float(capture._capture.get(cv2.CAP_PROP_FPS) or 30.0) if capture._capture else 30.0
+    belt_roi_manual = _parse_rect(args.belt_roi)
+    belt_auto_estimator: BeltRoiAutoEstimator | None = None
+    if args.belt_auto_roi and belt_roi_manual is None:
+        belt_auto_estimator = BeltRoiAutoEstimator(warmup_frames=15)
+        log.info("belt auto-ROI: collecting warmup frames ...")
+
+    belt_estimator = BeltMotionEstimator(
+        belt_roi=belt_roi_manual,
+        pixels_per_meter=args.belt_pixels_per_meter,
+        fps=capture_fps,
+        ema_alpha=args.belt_ema_alpha,
+        min_points=args.belt_min_points,
+        max_flow_std=args.belt_max_std,
+        playback_rate=args.playback_rate,
+    )
+    prev_belt_gray: np.ndarray | None = None
+
     # Frame stepping state
     step_request = 0  # -1 = back, 0 = none, +1 = forward
     frame_buffer = FrameBuffer(maxlen=args.frame_buffer_size or (
@@ -466,6 +496,26 @@ def main() -> None:
                     frame_buffer.push(pipeline_frame)
                 last_pipeline_frame = pipeline_frame
 
+            # ── Belt speed estimation ────────────────────────────────────
+            curr_belt_gray = cv2.cvtColor(pipeline_frame.processed_bgr, cv2.COLOR_BGR2GRAY)
+            belt_motion: BeltMotion | None = None
+
+            # Auto-ROI warmup: feed frames to estimator, excluding hand masks.
+            if belt_auto_estimator is not None and not belt_auto_estimator.ready:
+                hand_mask = _combined_mask(active_segmentation, curr_belt_gray.shape[:2]) if active_segmentation else None
+                belt_auto_estimator.update(curr_belt_gray, ignore_mask=hand_mask)
+                if belt_auto_estimator.ready:
+                    auto_roi = belt_auto_estimator.roi
+                    if auto_roi is not None:
+                        belt_estimator.belt_roi = auto_roi
+                        log.info("belt auto-ROI ready: %s", auto_roi)
+                    else:
+                        log.warning("belt auto-ROI failed; belt compensation disabled")
+
+            if prev_belt_gray is not None and belt_estimator.belt_roi is not None:
+                belt_motion = belt_estimator.update(prev_belt_gray, curr_belt_gray)
+            prev_belt_gray = curr_belt_gray
+
             if not _stepped:
                 seg_result = segment_worker.result_nowait()
                 if seg_result is not None:
@@ -527,6 +577,8 @@ def main() -> None:
                     last_segment_result_frame,
                     last_sam_error,
                     tracking_lost_frames=tracking_lost_frames,
+                    belt_motion=belt_motion,
+                    belt_estimator=belt_estimator,
                 )
                 last_visual = visual
 
@@ -545,6 +597,10 @@ def main() -> None:
                 "tracking_lost_frames": tracking_lost_frames,
                 "roi_sam_feeding": args.roi_sam_feeding,
                 "keypoints": summarize_result(keypoint_result) if keypoint_result is not None else {},
+                "belt_speed_m_s": belt_motion.speed_m_s if belt_motion else 0.0,
+                "belt_confidence": belt_motion.confidence if belt_motion else 0.0,
+                "belt_auto_roi": args.belt_auto_roi,
+                "belt_roi": list(belt_estimator.belt_roi) if belt_estimator.belt_roi else None,
             }
             if web_publisher is not None:
                 with profiler.stage("web_enqueue"):
@@ -867,8 +923,28 @@ def _visualize(
     last_segment_result_frame: int,
     last_sam_error: str | None,
     tracking_lost_frames: int = 0,
+    belt_motion: BeltMotion | None = None,
+    belt_estimator: BeltMotionEstimator | None = None,
 ) -> np.ndarray:
     view = frame.processed_bgr.copy()
+
+    # Draw belt ROI rectangle in yellow if defined.
+    # Prefer the estimator's current ROI (may be auto-estimated).
+    belt_roi = belt_estimator.belt_roi if belt_estimator.belt_roi is not None else _parse_rect(args.belt_roi)
+    if belt_roi is not None:
+        bx, by, bw, bh = belt_roi
+        roi_label = "BELT AUTO" if args.belt_auto_roi and belt_estimator.belt_roi is not None else "BELT"
+        cv2.rectangle(view, (bx, by), (bx + bw, by + bh), (0, 255, 255), 1)
+        cv2.putText(
+            view,
+            roi_label,
+            (bx, max(24, by - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
 
     # Determine whether *all* remaining segments are coasting (no observed/tracked).
     all_coasting = (
@@ -950,6 +1026,10 @@ def _visualize(
         f"segments: {seg_count}  keyframe: {last_segment_result_frame}  lost: {tracking_lost_frames}",
         "space pause/resume  q/esc quit",
     ]
+    if belt_motion is not None:
+        lines.append(
+            f"belt: {belt_motion.speed_m_s:.2f} m/s (conf={belt_motion.confidence:.2f})"
+        )
     if last_sam_error:
         lines.append(f"segment error: {last_sam_error[:100]}")
     view = put_status(view, lines)
