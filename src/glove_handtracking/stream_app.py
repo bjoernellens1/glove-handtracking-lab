@@ -246,6 +246,13 @@ def parse_args() -> argparse.Namespace:
         "1.0 = tight bbox, 2.0 = double the bbox size.",
     )
     parser.add_argument(
+        "--belt-roi",
+        default=None,
+        help="Conveyor-belt ROI for optical-flow compensation: x,y,w,h in process-frame coords. "
+        "When set, median flow inside this ROI is subtracted from hand flow, preventing drift "
+        "when the belt itself is moving.",
+    )
+    parser.add_argument(
         "--keypoints-input",
         choices=["full-frame", "processed-frame", "raw-crop", "masked-crop"],
         default="masked-crop",
@@ -340,7 +347,9 @@ def main() -> None:
         fallback_to_cpu=args.sam_fallback_to_cpu,
         top_k=args.segment_top_k,
     )
-    tracker = TemporalMaskTracker()
+    tracker = TemporalMaskTracker(
+        belt_roi=_parse_rect(args.belt_roi),
+    )
     hand_tracker = None if args.no_tracker else HandTracker(args.model, pipeline_config, mode="video")
     # Trackbar tuning UI for OpenCV display mode (mirrors app.py controls).
     opencv_display = args.display_mode in {"opencv", "both"}
@@ -485,24 +494,8 @@ def main() -> None:
                             active_segmentation = _limit_segments(tracked, args.segment_top_k)
                             tracking_lost_frames = 0
                         else:
+                            # Tracker dropped all segments (all coasted past max).
                             tracking_lost_frames += 1
-                            if tracking_lost_frames >= 10:
-                                # Tracking has been lost for too many frames.
-                                # Set confidence to negative so the visualization
-                                # shows the stale mask as clearly unreliable.
-                                if active_segmentation is not None:
-                                    stale_segs = []
-                                    for s in active_segmentation.segments:
-                                        stale_segs.append(
-                                            Segment(
-                                                mask=s.mask,
-                                                bbox=s.bbox,
-                                                area=s.area,
-                                                confidence=-abs(s.confidence),
-                                                label=s.label,
-                                            )
-                                        )
-                                    active_segmentation = SegmentationResult(stale_segs)
 
             with profiler.stage("roi_keypoints"):
                 selected = _select_segment(active_segmentation, args)
@@ -741,8 +734,8 @@ def _should_submit_segmentation(
         return True
     if current is None:
         return True
-    # Force re-segmentation if all tracked segments are stale (tracking lost).
-    if current.segments and all(s.confidence < 0 for s in current.segments):
+    # Force re-segmentation if all segments are coasting (optical flow lost).
+    if current.segments and all(s.track_status == "coasting" for s in current.segments):
         return True
     return frame_id % args.segment_refresh == 0
 
@@ -815,22 +808,27 @@ def _select_segment(segmentation: SegmentationResult | None, args: argparse.Name
         return None
     if args.segmenter == "none":
         return None
-    # Filter out stale segments (negative confidence = tracking lost)
-    fresh = [s for s in segmentation.segments if s.confidence >= 0]
-    if not fresh:
+    # Filter out stale (negative confidence) and coasting segments.
+    # Coasting segments are held bboxes where optical flow failed; they
+    # should not be used for MediaPipe ROI because the hand may have moved.
+    usable = [
+        s for s in segmentation.segments
+        if s.confidence >= 0 and s.track_status != "coasting"
+    ]
+    if not usable:
         return None
     roi = _parse_rect(args.segment_roi)
     point = _parse_point(args.segment_point)
     mode = args.segment_select
-    candidates = list(fresh)
+    candidates = list(usable)
     if roi is not None:
         candidates = [s for s in candidates if _bbox_intersects(s.bbox, roi)]
         if not candidates:
-            candidates = list(fresh)
+            candidates = list(usable)
     if mode == "largest-in-roi" and roi is not None:
         return max(candidates, key=lambda s: _intersection_area(s.bbox, roi)) if candidates else None
     if mode == "nearest-point" or point is not None:
-        target = point or (fresh[0].bbox[0] + 100, fresh[0].bbox[1] + 100)
+        target = point or (usable[0].bbox[0] + 100, usable[0].bbox[1] + 100)
         return min(candidates, key=lambda s: _center_distance(s.bbox, target)) if candidates else None
     if mode == "lower-half":
         return max(candidates, key=lambda s: (_bbox_center(s.bbox)[1], s.area)) if candidates else None
@@ -872,35 +870,46 @@ def _visualize(
 ) -> np.ndarray:
     view = frame.processed_bgr.copy()
 
-    # Detect whether tracking is lost (stale mask with negative confidence)
-    tracking_lost = False
-    if segmentation is not None and segmentation.segments:
-        for seg in segmentation.segments:
-            if seg.confidence < 0:
-                tracking_lost = True
-                break
+    # Determine whether *all* remaining segments are coasting (no observed/tracked).
+    all_coasting = (
+        segmentation is not None
+        and segmentation.segments != []
+        and all(s.track_status == "coasting" for s in segmentation.segments)
+    )
 
     if segmentation is not None:
         combined = _combined_mask(segmentation, view.shape[:2])
         view = overlay_mask(view, combined, 35, enabled=True)
         for segment in segmentation.segments:
             x, y, w, h = segment.bbox
-            is_stale = segment.confidence < 0
-            # Stale/tracking-lost masks get a dimmer, dashed-looking box
-            box_color = (40, 220, 255) if not is_stale else (80, 80, 180)
-            label_color = (40, 220, 255) if not is_stale else (120, 120, 200)
-            thickness = 2 if not is_stale else 1
+            status = segment.track_status
+            # Colour-code by track lifecycle state.
+            if status == "observed":
+                box_color = (40, 220, 255)    # cyan
+                label_color = (40, 220, 255)
+                thickness = 2
+            elif status == "tracked":
+                box_color = (0, 255, 128)     # green
+                label_color = (0, 255, 128)
+                thickness = 2
+            elif status == "coasting":
+                box_color = (80, 80, 180)     # dim purple
+                label_color = (120, 120, 200)
+                thickness = 1
+            else:
+                box_color = (80, 80, 180)
+                label_color = (120, 120, 200)
+                thickness = 1
+
             confidence = abs(segment.confidence)
+            label = f"[{status[:3].upper()}] {segment.label} {confidence:.2f}"
             cv2.rectangle(view, (x, y), (x + w, y + h), box_color, thickness)
-            label = f"{segment.label} {confidence:.2f}"
-            if is_stale:
-                label = f"STALE {label}"
             cv2.putText(
                 view,
                 label,
                 (x, max(24, y - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
+                0.7,
                 label_color,
                 2,
                 cv2.LINE_AA,
@@ -916,10 +925,10 @@ def _visualize(
             2,
             cv2.LINE_AA,
         )
-    if tracking_lost:
+    if all_coasting:
         cv2.putText(
             view,
-            "TRACKING LOST",
+            "TRACKING LOST (all coasting)",
             (30, 140),
             cv2.FONT_HERSHEY_SIMPLEX,
             1.0,
@@ -938,7 +947,7 @@ def _visualize(
         status_parts.append("PAUSED")
     lines = [
         "  ".join(status_parts),
-        f"segments: {seg_count}  keyframe: {last_segment_result_frame}  tracking-lost: {tracking_lost_frames if tracking_lost else 0}",
+        f"segments: {seg_count}  keyframe: {last_segment_result_frame}  lost: {tracking_lost_frames}",
         "space pause/resume  q/esc quit",
     ]
     if last_sam_error:
