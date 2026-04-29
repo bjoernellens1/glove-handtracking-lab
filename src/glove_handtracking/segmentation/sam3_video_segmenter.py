@@ -76,6 +76,12 @@ class Sam3VideoSegmenter:
 
         from transformers import Sam3VideoModel, Sam3VideoProcessor  # noqa: PLC0415
 
+        # On ROCm, the cv_utils kernels (CUDA-only) will always fail to load.
+        # Patch the loader to skip the attempt and use CPU fallbacks, which
+        # avoids noisy warning logs on every SAM3-video session.
+        if self._is_rocm:
+            _patch_cv_utils_loader()
+
         self._model = Sam3VideoModel.from_pretrained(model_path).to(self._device, dtype=self._dtype)
         self._model.eval()
         self._processor = Sam3VideoProcessor.from_pretrained(model_path)
@@ -309,3 +315,26 @@ class Sam3VideoSegmenter:
             "bf16": self._torch.bfloat16,
             "fp16": self._torch.float16,
         }.get(dtype_str, self._torch.float32)
+
+
+def _patch_cv_utils_loader() -> None:
+    """Monkey-patch transformers SAM3 cv_utils kernel loader to skip on ROCm.
+
+    The ``kernels-community/cv-utils`` package only ships CUDA builds;
+    on ROCm the import fails with a noisy warning.  The SAM3 model already
+    falls back to pure-PyTorch / CPU paths when the kernel is unavailable,
+    so skipping the load attempt is safe.
+    """
+    try:
+        import transformers.models.sam3_video.modeling_sam3_video as _sam3_mod  # noqa: PLC0415
+    except Exception:
+        return
+
+    if getattr(_sam3_mod, "cv_utils_kernel", None) is not None:
+        # Already attempted loading; don't touch it.
+        return
+
+    def _noop_loader() -> None:
+        _sam3_mod.cv_utils_kernel = False  # type: ignore[attr-defined]
+
+    _sam3_mod._load_cv_utils_kernel_once = _noop_loader  # type: ignore[attr-defined]
