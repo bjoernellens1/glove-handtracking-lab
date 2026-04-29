@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import cv2
@@ -7,6 +8,8 @@ import numpy as np
 from PIL import Image
 
 from glove_handtracking.segmentation.models import Segment, SegmentationResult
+
+log = logging.getLogger(__name__)
 
 
 class Sam3VideoSegmenter:
@@ -26,6 +29,17 @@ class Sam3VideoSegmenter:
       **not** use ``TemporalMaskTracker`` alongside this backend.
     * ``max_masks`` — pre-filter top-K masks by score **before** CPU
       transfer so we avoid expensive ``.cpu().numpy()`` on discarded masks.
+
+    **ROCm stability notes**
+
+    * All GPU → CPU transfers are preceded by an explicit
+      ``torch.cuda.synchronize()`` to avoid HSA race conditions.
+    * The processor is called with ``return_tensors="pt"`` only (no mixed
+      NumPy/Torch paths) to keep tensor ownership clear.
+    * ``torch.cuda.empty_cache()`` is called periodically (every
+      ``_gc_interval`` frames) to mitigate MIOpen kernel-cache bloat on
+      AMD GPUs.
+    * Output mask tensors are filtered **on GPU** before any CPU transfer.
     """
 
     name = "sam3-video"
@@ -41,6 +55,7 @@ class Sam3VideoSegmenter:
         mask_threshold: float = 0.5,
         min_area: int = 700,
         max_masks: int = 3,
+        gc_interval: int = 60,
     ) -> None:
         if not model_path:
             raise ValueError("model_path is required")
@@ -50,14 +65,22 @@ class Sam3VideoSegmenter:
         self.mask_threshold = mask_threshold
         self.min_area = min_area
         self.max_masks = max(max_masks, 1)
+        self.gc_interval = gc_interval
 
         import torch  # noqa: PLC0415
 
         self._torch = torch
         self._device = self._resolve_device(device)
         self._dtype = self._resolve_dtype(torch_dtype)
+        self._is_rocm = self._torch.version.hip is not None
 
         from transformers import Sam3VideoModel, Sam3VideoProcessor  # noqa: PLC0415
+
+        # On ROCm, the cv_utils kernels (CUDA-only) will always fail to load.
+        # Patch the loader to skip the attempt and use CPU fallbacks, which
+        # avoids noisy warning logs on every SAM3-video session.
+        if self._is_rocm:
+            _patch_cv_utils_loader()
 
         self._model = Sam3VideoModel.from_pretrained(model_path).to(self._device, dtype=self._dtype)
         self._model.eval()
@@ -154,6 +177,12 @@ class Sam3VideoSegmenter:
             )
             # Session is updated **in-place** by the model; do NOT reassign.
 
+        # Synchronize GPU before touching output tensors on CPU.
+        # This is critical on ROCm to avoid HSA race conditions during the
+        # implicit sync triggered by .cpu() / .tolist() / .numpy() calls.
+        # On CUDA it is also correct and cheap when the device is idle.
+        self._torch.cuda.synchronize(self._device)
+
         processed = self._processor.postprocess_outputs(
             self._session,
             outputs,
@@ -165,22 +194,28 @@ class Sam3VideoSegmenter:
         masks_raw = processed.get("masks", [])
         boxes_raw = processed.get("boxes", [])
 
-        # Normalise to Python lists.
+        # ---- Pre-filter top-K by score ON GPU (avoid CPU transfers for
+        #      discarded masks) ----
+        if hasattr(scores_raw, "cpu"):
+            # Move scores to CPU early — they are small (K scalars).
+            scores_list = scores_raw.cpu().tolist()
+        else:
+            scores_list = list(scores_raw) if scores_raw else []
+
         if hasattr(object_ids_raw, "cpu"):
             object_ids_list = object_ids_raw.cpu().tolist()
         else:
             object_ids_list = list(object_ids_raw) if object_ids_raw else []
-        if hasattr(scores_raw, "cpu"):
-            scores_list = scores_raw.cpu().tolist()
-        else:
-            scores_list = list(scores_raw) if scores_raw else []
 
         n = len(object_ids_list) if object_ids_list else 0
         if n == 0:
             return SegmentationResult(segments=[])
 
-        # ---- Pre-filter top-K by score BEFORE CPU mask transfer ----
-        idx_by_score = sorted(range(n), key=lambda i: scores_list[i] if i < len(scores_list) else 0.0, reverse=True)
+        idx_by_score = sorted(
+            range(n),
+            key=lambda i: scores_list[i] if i < len(scores_list) else 0.0,
+            reverse=True,
+        )
         top_indices = set(idx_by_score[: self.max_masks])
 
         # ---- Convert boxes lazily (only for top-K) ----
@@ -215,6 +250,11 @@ class Sam3VideoSegmenter:
                 )
             )
         segments.sort(key=lambda s: (s.confidence, s.area), reverse=True)
+
+        # Periodic GPU cache cleanup to mitigate MIOpen kernel-cache bloat.
+        if self._is_rocm and self._frame_idx % self.gc_interval == 0:
+            self._torch.cuda.empty_cache()
+
         return SegmentationResult(segments=segments)
 
     # ------------------------------------------------------------------
@@ -275,3 +315,26 @@ class Sam3VideoSegmenter:
             "bf16": self._torch.bfloat16,
             "fp16": self._torch.float16,
         }.get(dtype_str, self._torch.float32)
+
+
+def _patch_cv_utils_loader() -> None:
+    """Monkey-patch transformers SAM3 cv_utils kernel loader to skip on ROCm.
+
+    The ``kernels-community/cv-utils`` package only ships CUDA builds;
+    on ROCm the import fails with a noisy warning.  The SAM3 model already
+    falls back to pure-PyTorch / CPU paths when the kernel is unavailable,
+    so skipping the load attempt is safe.
+    """
+    try:
+        import transformers.models.sam3_video.modeling_sam3_video as _sam3_mod  # noqa: PLC0415
+    except Exception:
+        return
+
+    if getattr(_sam3_mod, "cv_utils_kernel", None) is not None:
+        # Already attempted loading; don't touch it.
+        return
+
+    def _noop_loader() -> None:
+        _sam3_mod.cv_utils_kernel = False  # type: ignore[attr-defined]
+
+    _sam3_mod._load_cv_utils_kernel_once = _noop_loader  # type: ignore[attr-defined]

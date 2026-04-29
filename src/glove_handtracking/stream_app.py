@@ -32,6 +32,7 @@ from glove_handtracking.runtime.device import (
     torch_runtime_info,
 )
 from glove_handtracking.segmentation import SegmentationResult
+from glove_handtracking.segmentation.belt_motion import BeltMotion, BeltMotionEstimator, BeltRoiAutoEstimator
 from glove_handtracking.runtime.logging import configure_logging, startup_panel, timing_table
 from glove_handtracking.runtime.profiling import StageProfiler
 from glove_handtracking.runtime.queues import LatestQueue
@@ -232,6 +233,37 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--roi-expand", type=float, default=0.45)
     parser.add_argument("--roi-size", type=int, default=256)
     parser.add_argument(
+        "--roi-sam-feeding",
+        action="store_true",
+        help="Feed only a cropped ROI to SAM3 instead of the full frame. Uses the current "
+        "tracked segment bbox as the ROI, expanded by --roi-sam-expand. This reduces SAM3 "
+        "input size and improves inference speed, especially on ROCm.",
+    )
+    parser.add_argument(
+        "--roi-sam-expand",
+        type=float,
+        default=1.5,
+        help="Expansion factor for the ROI crop fed to SAM3 when --roi-sam-feeding is active. "
+        "1.0 = tight bbox, 2.0 = double the bbox size.",
+    )
+    parser.add_argument(
+        "--belt-roi",
+        default=None,
+        help="Conveyor-belt ROI for optical-flow compensation: x,y,w,h in process-frame coords. "
+        "When set, median flow inside this ROI is subtracted from hand flow, preventing drift "
+        "when the belt itself is moving.",
+    )
+    parser.add_argument("--belt-pixels-per-meter", type=float, default=100.0, help="Calibration: how many pixels equal 1 meter in the scene.")
+    parser.add_argument("--belt-ema-alpha", type=float, default=0.85, help="EMA smoothing factor for belt speed (0=very smooth, 1=no smoothing).")
+    parser.add_argument("--belt-min-points", type=int, default=10, help="Minimum tracked points in belt ROI for valid measurement.")
+    parser.add_argument("--belt-max-std", type=float, default=5.0, help="Max flow standard deviation in belt ROI (px).")
+    parser.add_argument(
+        "--belt-auto-roi",
+        action="store_true",
+        help="Auto-estimate the belt ROI from dominant motion during the first N frames. "
+        "Ignores hand masks if available. Mutually exclusive with --belt-roi.",
+    )
+    parser.add_argument(
         "--keypoints-input",
         choices=["full-frame", "processed-frame", "raw-crop", "masked-crop"],
         default="masked-crop",
@@ -326,7 +358,9 @@ def main() -> None:
         fallback_to_cpu=args.sam_fallback_to_cpu,
         top_k=args.segment_top_k,
     )
-    tracker = TemporalMaskTracker()
+    tracker = TemporalMaskTracker(
+        belt_roi=_parse_rect(args.belt_roi),
+    )
     hand_tracker = None if args.no_tracker else HandTracker(args.model, pipeline_config, mode="video")
     # Trackbar tuning UI for OpenCV display mode (mirrors app.py controls).
     opencv_display = args.display_mode in {"opencv", "both"}
@@ -345,9 +379,29 @@ def main() -> None:
     active_segmentation: SegmentationResult | None = None
     last_segment_result_frame = -1
     last_sam_error: str | None = None
+    tracking_lost_frames = 0  # consecutive frames where temporal tracking failed
 
     capture.start()
     segment_worker.start()
+
+    # Belt speed estimation (conveyor belt optical flow).
+    capture_fps = float(capture._capture.get(cv2.CAP_PROP_FPS) or 30.0) if capture._capture else 30.0
+    belt_roi_manual = _parse_rect(args.belt_roi)
+    belt_auto_estimator: BeltRoiAutoEstimator | None = None
+    if args.belt_auto_roi and belt_roi_manual is None:
+        belt_auto_estimator = BeltRoiAutoEstimator(warmup_frames=15)
+        log.info("belt auto-ROI: collecting warmup frames ...")
+
+    belt_estimator = BeltMotionEstimator(
+        belt_roi=belt_roi_manual,
+        pixels_per_meter=args.belt_pixels_per_meter,
+        fps=capture_fps,
+        ema_alpha=args.belt_ema_alpha,
+        min_points=args.belt_min_points,
+        max_flow_std=args.belt_max_std,
+        playback_rate=args.playback_rate,
+    )
+    prev_belt_gray: np.ndarray | None = None
 
     # Frame stepping state
     step_request = 0  # -1 = back, 0 = none, +1 = forward
@@ -403,13 +457,14 @@ def main() -> None:
                         segmentation = _step_segmentation_hsv(pipeline_frame, args, pipeline_config)
                     elif segment_worker.segmenter_name != "none":
                         blocking_result = segment_worker.run_blocking(
-                            _build_segmentation_job(pipeline_frame, args)
+                            _build_segmentation_job(pipeline_frame, args, active_segmentation)
                         )
                         segmentation = blocking_result.segmentation if blocking_result else None
                     else:
                         segmentation = None
                     if segmentation is not None:
                         active_segmentation = tracker.refresh(pipeline_frame.processed_bgr, segmentation)
+                        tracking_lost_frames = 0
                 else:
                     log.warning("frame %s not in buffer (buffer size %s)", target_id, len(frame_buffer._frames))
                     step_request = 0
@@ -441,6 +496,26 @@ def main() -> None:
                     frame_buffer.push(pipeline_frame)
                 last_pipeline_frame = pipeline_frame
 
+            # ── Belt speed estimation ────────────────────────────────────
+            curr_belt_gray = cv2.cvtColor(pipeline_frame.processed_bgr, cv2.COLOR_BGR2GRAY)
+            belt_motion: BeltMotion | None = None
+
+            # Auto-ROI warmup: feed frames to estimator, excluding hand masks.
+            if belt_auto_estimator is not None and not belt_auto_estimator.ready:
+                hand_mask = _combined_mask(active_segmentation, curr_belt_gray.shape[:2]) if active_segmentation else None
+                belt_auto_estimator.update(curr_belt_gray, ignore_mask=hand_mask)
+                if belt_auto_estimator.ready:
+                    auto_roi = belt_auto_estimator.roi
+                    if auto_roi is not None:
+                        belt_estimator.belt_roi = auto_roi
+                        log.info("belt auto-ROI ready: %s", auto_roi)
+                    else:
+                        log.warning("belt auto-ROI failed; belt compensation disabled")
+
+            if prev_belt_gray is not None and belt_estimator.belt_roi is not None:
+                belt_motion = belt_estimator.update(prev_belt_gray, curr_belt_gray)
+            prev_belt_gray = curr_belt_gray
+
             if not _stepped:
                 seg_result = segment_worker.result_nowait()
                 if seg_result is not None:
@@ -451,12 +526,14 @@ def main() -> None:
                             _limit_segments(seg_result.segmentation, args.segment_top_k),
                         )
                         last_segment_result_frame = seg_result.frame_id
+                        tracking_lost_frames = 0
                     elif seg_result.error:
                         last_sam_error = seg_result.error
 
                 with profiler.stage("segment_submit_track"):
                     if _should_submit_segmentation(args, pipeline_frame.frame_id, segment_worker, active_segmentation):
-                        segment_worker.submit(_build_segmentation_job(pipeline_frame, args))
+                        seg_job = _build_segmentation_job(pipeline_frame, args, active_segmentation)
+                        segment_worker.submit(seg_job)
                     if args.segmenter == "none":
                         active_segmentation = None
                     elif args.segment_mode == "every-frame":
@@ -465,6 +542,10 @@ def main() -> None:
                         tracked = tracker.track(pipeline_frame.processed_bgr)
                         if tracked is not None:
                             active_segmentation = _limit_segments(tracked, args.segment_top_k)
+                            tracking_lost_frames = 0
+                        else:
+                            # Tracker dropped all segments (all coasted past max).
+                            tracking_lost_frames += 1
 
             with profiler.stage("roi_keypoints"):
                 selected = _select_segment(active_segmentation, args)
@@ -495,6 +576,9 @@ def main() -> None:
                     paused,
                     last_segment_result_frame,
                     last_sam_error,
+                    tracking_lost_frames=tracking_lost_frames,
+                    belt_motion=belt_motion,
+                    belt_estimator=belt_estimator,
                 )
                 last_visual = visual
 
@@ -509,7 +593,14 @@ def main() -> None:
                 "segments": len(active_segmentation.segments) if active_segmentation else 0,
                 "last_segment_result_frame": last_segment_result_frame,
                 "last_sam_error": last_sam_error,
+                "tracking_lost": tracking_lost_frames > 0,
+                "tracking_lost_frames": tracking_lost_frames,
+                "roi_sam_feeding": args.roi_sam_feeding,
                 "keypoints": summarize_result(keypoint_result) if keypoint_result is not None else {},
+                "belt_speed_m_s": belt_motion.speed_m_s if belt_motion else 0.0,
+                "belt_confidence": belt_motion.confidence if belt_motion else 0.0,
+                "belt_auto_roi": args.belt_auto_roi,
+                "belt_roi": list(belt_estimator.belt_roi) if belt_estimator.belt_roi else None,
             }
             if web_publisher is not None:
                 with profiler.stage("web_enqueue"):
@@ -607,22 +698,83 @@ def _resize_to(image: np.ndarray, width: int | None, height: int | None) -> np.n
     return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
 
 
-def _build_segmentation_job(frame: PipelineFrame, args: argparse.Namespace) -> SegmentationJob:
+def _build_segmentation_job(
+    frame: PipelineFrame,
+    args: argparse.Namespace,
+    active_segmentation: SegmentationResult | None = None,
+) -> SegmentationJob:
+    """Build a segmentation job, optionally cropping to an ROI for efficiency.
+
+    When ``--roi-sam-feeding`` is active and an active segmentation (tracked
+    mask) exists, the frame is cropped to the segment's expanded bounding box
+    before being sent to the segmenter.  The resulting masks are remapped back
+    to full-frame coordinates in the worker via ``roi_offset_*``.
+
+    Scale factors:
+    - ROI feeding active: scale = crop / segmenter_input (masks/bboxes are
+      first mapped from segmenter coords to crop coords, then offset)
+    - No ROI feeding: scale = full_frame / segmenter_input (existing behavior)
+    """
     image = frame.process_bgr if args.segment_source == "process" else frame.processed_bgr
     source_h, source_w = image.shape[:2]
-    seg_w = args.segment_width or source_w
-    seg_h = args.segment_height or int(source_h * (seg_w / source_w))
-    if seg_w != source_w or seg_h != source_h:
-        segment_image = cv2.resize(image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
+
+    roi_offset_x = 0
+    roi_offset_y = 0
+    roi_output_shape = None
+    crop_image = image
+
+    # ROI-based SAM feeding: crop frame to expanded segment bbox.
+    # Skip if all segments are stale (negative confidence = tracking lost).
+    fresh_segments = [
+        s for s in (active_segmentation.segments if active_segmentation else [])
+        if s.confidence >= 0
+    ]
+    if args.roi_sam_feeding and fresh_segments:
+        # Use the highest-confidence fresh segment for cropping.
+        best_seg = max(fresh_segments, key=lambda s: s.confidence * max(1, s.area))
+        bx, by, bw, bh = best_seg.bbox
+        # Expand the crop region.
+        expand = max(1.0, args.roi_sam_expand)
+        pad_x = int(bw * (expand - 1.0) / 2)
+        pad_y = int(bh * (expand - 1.0) / 2)
+        cx1 = max(0, bx - pad_x)
+        cy1 = max(0, by - pad_y)
+        cx2 = min(source_w, bx + bw + pad_x)
+        cy2 = min(source_h, by + bh + pad_y)
+        # Ensure minimum crop size.
+        crop_w = max(64, cx2 - cx1)
+        crop_h = max(64, cy2 - cy1)
+        crop_image = image[cy1 : cy1 + crop_h, cx1 : cx1 + crop_w]
+        roi_offset_x = cx1
+        roi_offset_y = cy1
+        roi_output_shape = (crop_h, crop_w)
+
+    seg_w = args.segment_width or crop_image.shape[1]
+    seg_h = args.segment_height or int(crop_image.shape[0] * (seg_w / max(1, crop_image.shape[1])))
+    if seg_w != crop_image.shape[1] or seg_h != crop_image.shape[0]:
+        segment_image = cv2.resize(crop_image, (seg_w, seg_h), interpolation=cv2.INTER_AREA)
     else:
-        segment_image = image
+        segment_image = crop_image
+
+    if roi_output_shape is not None:
+        # ROI feeding: scale from segmenter coords -> crop coords.
+        scale_x = crop_image.shape[1] / max(1, segment_image.shape[1])
+        scale_y = crop_image.shape[0] / max(1, segment_image.shape[0])
+    else:
+        # Full frame: scale from segmenter coords -> full-frame coords.
+        scale_x = source_w / max(1, segment_image.shape[1])
+        scale_y = source_h / max(1, segment_image.shape[0])
+
     return SegmentationJob(
         frame_id=frame.frame_id,
         timestamp_ms=frame.timestamp_ms,
         image_bgr=segment_image,
         output_shape=(source_h, source_w),
-        scale_x=source_w / segment_image.shape[1],
-        scale_y=source_h / segment_image.shape[0],
+        scale_x=scale_x,
+        scale_y=scale_y,
+        roi_offset_x=roi_offset_x,
+        roi_offset_y=roi_offset_y,
+        roi_output_shape=roi_output_shape,
     )
 
 
@@ -636,7 +788,12 @@ def _should_submit_segmentation(
         return False
     if args.force_segmentation or args.segment_mode == "every-frame":
         return True
-    return current is None or frame_id % args.segment_refresh == 0
+    if current is None:
+        return True
+    # Force re-segmentation if all segments are coasting (optical flow lost).
+    if current.segments and all(s.track_status == "coasting" for s in current.segments):
+        return True
+    return frame_id % args.segment_refresh == 0
 
 
 def _limit_segments(segmentation: SegmentationResult | None, top_k: int) -> SegmentationResult | None:
@@ -707,18 +864,27 @@ def _select_segment(segmentation: SegmentationResult | None, args: argparse.Name
         return None
     if args.segmenter == "none":
         return None
+    # Filter out stale (negative confidence) and coasting segments.
+    # Coasting segments are held bboxes where optical flow failed; they
+    # should not be used for MediaPipe ROI because the hand may have moved.
+    usable = [
+        s for s in segmentation.segments
+        if s.confidence >= 0 and s.track_status != "coasting"
+    ]
+    if not usable:
+        return None
     roi = _parse_rect(args.segment_roi)
     point = _parse_point(args.segment_point)
     mode = args.segment_select
-    candidates = list(segmentation.segments)
+    candidates = list(usable)
     if roi is not None:
         candidates = [s for s in candidates if _bbox_intersects(s.bbox, roi)]
         if not candidates:
-            candidates = list(segmentation.segments)
+            candidates = list(usable)
     if mode == "largest-in-roi" and roi is not None:
         return max(candidates, key=lambda s: _intersection_area(s.bbox, roi)) if candidates else None
     if mode == "nearest-point" or point is not None:
-        target = point or (segmentation.segments[0].bbox[0] + 100, segmentation.segments[0].bbox[1] + 100)
+        target = point or (usable[0].bbox[0] + 100, usable[0].bbox[1] + 100)
         return min(candidates, key=lambda s: _center_distance(s.bbox, target)) if candidates else None
     if mode == "lower-half":
         return max(candidates, key=lambda s: (_bbox_center(s.bbox)[1], s.area)) if candidates else None
@@ -756,21 +922,71 @@ def _visualize(
     paused: bool,
     last_segment_result_frame: int,
     last_sam_error: str | None,
+    tracking_lost_frames: int = 0,
+    belt_motion: BeltMotion | None = None,
+    belt_estimator: BeltMotionEstimator | None = None,
 ) -> np.ndarray:
     view = frame.processed_bgr.copy()
+
+    # Draw belt ROI rectangle in yellow if defined.
+    # Prefer the estimator's current ROI (may be auto-estimated).
+    belt_roi = belt_estimator.belt_roi if belt_estimator.belt_roi is not None else _parse_rect(args.belt_roi)
+    if belt_roi is not None:
+        bx, by, bw, bh = belt_roi
+        roi_label = "BELT AUTO" if args.belt_auto_roi and belt_estimator.belt_roi is not None else "BELT"
+        cv2.rectangle(view, (bx, by), (bx + bw, by + bh), (0, 255, 255), 1)
+        cv2.putText(
+            view,
+            roi_label,
+            (bx, max(24, by - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+    # Determine whether *all* remaining segments are coasting (no observed/tracked).
+    all_coasting = (
+        segmentation is not None
+        and segmentation.segments != []
+        and all(s.track_status == "coasting" for s in segmentation.segments)
+    )
+
     if segmentation is not None:
         combined = _combined_mask(segmentation, view.shape[:2])
         view = overlay_mask(view, combined, 35, enabled=True)
         for segment in segmentation.segments:
             x, y, w, h = segment.bbox
-            cv2.rectangle(view, (x, y), (x + w, y + h), (40, 220, 255), 2)
+            status = segment.track_status
+            # Colour-code by track lifecycle state.
+            if status == "observed":
+                box_color = (40, 220, 255)    # cyan
+                label_color = (40, 220, 255)
+                thickness = 2
+            elif status == "tracked":
+                box_color = (0, 255, 128)     # green
+                label_color = (0, 255, 128)
+                thickness = 2
+            elif status == "coasting":
+                box_color = (80, 80, 180)     # dim purple
+                label_color = (120, 120, 200)
+                thickness = 1
+            else:
+                box_color = (80, 80, 180)
+                label_color = (120, 120, 200)
+                thickness = 1
+
+            confidence = abs(segment.confidence)
+            label = f"[{status[:3].upper()}] {segment.label} {confidence:.2f}"
+            cv2.rectangle(view, (x, y), (x + w, y + h), box_color, thickness)
             cv2.putText(
                 view,
-                f"{segment.label} {segment.confidence:.2f}",
+                label,
                 (x, max(24, y - 8)),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (40, 220, 255),
+                0.7,
+                label_color,
                 2,
                 cv2.LINE_AA,
             )
@@ -785,16 +1001,35 @@ def _visualize(
             2,
             cv2.LINE_AA,
         )
+    if all_coasting:
+        cv2.putText(
+            view,
+            "TRACKING LOST (all coasting)",
+            (30, 140),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            (0, 0, 255),
+            3,
+            cv2.LINE_AA,
+        )
     if keypoint_result is not None:
         if roi_crop is not None and args.keypoints_input in {"raw-crop", "masked-crop"}:
             view = _draw_roi_landmarks(view, keypoint_result, roi_crop)
         else:
             view = draw_landmarks(view, keypoint_result)
+    seg_count = len(segmentation.segments) if segmentation else 0
+    status_parts = [f"frame: {frame.frame_id}", f"pipeline fps: {fps:.1f}"]
+    if paused:
+        status_parts.append("PAUSED")
     lines = [
-        f"frame: {frame.frame_id}  pipeline fps: {fps:.1f}  paused: {paused}",
-        f"segments: {len(segmentation.segments) if segmentation else 0}  keyframe: {last_segment_result_frame}",
+        "  ".join(status_parts),
+        f"segments: {seg_count}  keyframe: {last_segment_result_frame}  lost: {tracking_lost_frames}",
         "space pause/resume  q/esc quit",
     ]
+    if belt_motion is not None:
+        lines.append(
+            f"belt: {belt_motion.speed_m_s:.2f} m/s (conf={belt_motion.confidence:.2f})"
+        )
     if last_sam_error:
         lines.append(f"segment error: {last_sam_error[:100]}")
     view = put_status(view, lines)

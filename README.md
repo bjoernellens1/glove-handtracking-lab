@@ -130,6 +130,25 @@ uv run python -m glove_handtracking.stream_app \
 
 Open the web UI at **http://127.0.0.1:8765/** — all 31 tuning sliders (HSV, mask, crop, colorize, etc.) are available in the browser panel.
 
+**Container run with belt compensation, ROI feeding, and playback rate:**
+
+```bash
+VIDEO="/home/bjoern/Downloads/GX020084.MP4" WEB_PORT=8765 scripts/run_rocm72_container.sh bash -lc '
+  scripts/setup_rocm72_container_deps.sh
+  source scripts/rocm_safe_env.sh
+  python -m glove_handtracking.stream_app \
+    --source "$VIDEO" \
+    --model models/hand_landmarker.task \
+    --config configs/default.yaml \
+    --segmenter sam3-video \
+    --segment-prompts "gloves" \
+    --torch-device rocm --torch-dtype bf16 \
+    --segment-width 384 --segment-top-k 3 \
+    --display-mode web --web-port 8765 --timing-every 30 --playback-rate 0.2 --belt-roi 0,400,960,200 \
+    --roi-sam-feeding
+'
+```
+
 ---
 
 ## Web UI controls

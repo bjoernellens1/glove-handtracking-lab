@@ -292,6 +292,8 @@ var refresh = async function() {
         var ps = document.getElementById('metricPaused');
         ps.textContent = s.paused ? 'PAUSED' : 'running';
         ps.className = 'metric-value ' + (s.paused ? 'paused' : 'running');
+        document.getElementById('metricBeltSpeed').textContent = typeof s.belt_speed_m_s === 'number' ? s.belt_speed_m_s.toFixed(2) : '--';
+        document.getElementById('metricBeltConf').textContent = typeof s.belt_confidence === 'number' ? s.belt_confidence.toFixed(2) : '--';
     } catch(e) {
         document.getElementById('status').textContent = 'status unavailable';
     }
@@ -410,6 +412,8 @@ document.addEventListener('keydown', function(e) {
 <div class="metric"><span class="metric-label">FPS</span><span class="metric-value" id="metricFps">--</span></div>
 <div class="metric"><span class="metric-label">Segments</span><span class="metric-value" id="metricSegments">--</span></div>
 <div class="metric"><span class="metric-label">State</span><span class="metric-value running" id="metricPaused">running</span></div>
+<div class="metric"><span class="metric-label">Belt m/s</span><span class="metric-value" id="metricBeltSpeed">--</span></div>
+<div class="metric"><span class="metric-label">Belt Conf</span><span class="metric-value" id="metricBeltConf">--</span></div>
 </div>
 
 </div>

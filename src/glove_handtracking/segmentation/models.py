@@ -12,6 +12,11 @@ class Segment:
     area: int
     confidence: float
     label: str = "glove"
+    # Track lifecycle state for temporal tracking:
+    #   observed = confirmed by detector/segmenter this frame
+    #   tracked  = propagated by optical flow from previous frame
+    #   coasting = optical flow failed, bbox held with decaying confidence
+    track_status: str = "observed"
 
 
 @dataclass(frozen=True)
